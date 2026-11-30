@@ -6,6 +6,7 @@ from dateutil.relativedelta import relativedelta
 from freezegun import freeze_time
 from parameterized import parameterized
 
+from django.contrib.contenttypes.models import ContentType
 from django.test import TestCase
 from django.utils import timezone
 
@@ -97,3 +98,72 @@ class ArchivePolicyTest(TestCase):
         del policy.config['schema']['requested_at']
 
         self.assertIsNone(policy.get_index_field())
+
+
+class ModelProblemsTest(TestCase):
+
+    def _policy(self, **config):
+        return create_policy(config={**API_REQUEST_CONFIG, **config})
+
+    def test_policy_that_matches_its_model(self):
+        self.assertEqual(self._policy().model_problems(), [])
+
+    def test_type_changed_in_the_model_is_not_followed_by_itself(self):
+        schema = {**API_REQUEST_CONFIG['schema'], 'amount': 'Decimal(10,2)'}
+        policy = self._policy(schema=schema)
+
+        problems = policy.model_problems()
+
+        policy.refresh_from_db()
+        self.assertEqual(problems, ['amount is saved as Decimal(10,2) but the field is now Decimal(14,2)'])
+        self.assertEqual(policy.config['schema'], schema)
+
+    def test_schema_may_name_a_foreign_key_by_its_field_name(self):
+        schema = {key: value for key, value in API_REQUEST_CONFIG['schema'].items() if key != 'customer_id'}
+
+        self.assertEqual(self._policy(schema={**schema, 'customer': 'Int64'}).model_problems(), [])
+
+    @parameterized.expand([
+        ('decimal_with_a_space', {'schema': {**API_REQUEST_CONFIG['schema'], 'amount': 'Decimal(14, 2)'}}),
+        ('primary_key_as_pk', {'schema': {'pk': 'String', 'requested_at': 'Datetime'}}),
+        ('field_of_a_relation', {'schema': {**API_REQUEST_CONFIG['schema'], 'customer__name': 'String'}}),
+        ('random_ordering', {'ordering': ['-requested_at', '?']}),
+    ])
+    def test_other_columns_and_orderings_that_values_and_order_by_take(self, _, config):
+        self.assertEqual(self._policy(**config).model_problems(), [])
+
+    def test_paths_through_relations_attnames_transforms_and_pk_still_exist(self):
+        policy = self._policy(
+            filter={
+                **API_REQUEST_CONFIG['filter'],
+                'fields': ['requested_at', 'customer__registered_at', 'requested_at__date', 'headers__sent_at'],
+            },
+            ordering=['customer_id', '-pk', 'customer__pk'],
+        )
+
+        self.assertEqual(policy.model_problems(), [])
+
+    @parameterized.expand([
+        ('removed_or_renamed_column', {'schema': {**API_REQUEST_CONFIG['schema'], 'gone': 'String'}},
+         'the saved column gone is no longer in the model'),
+        ('path_in_the_filter_and_in_the_ordering',
+         {'filter': {**API_REQUEST_CONFIG['filter'], 'fields': ['gone_at']}, 'ordering': ['-gone_at']},
+         'gone_at is no longer in the model'),
+        ('filter_field', {'filter': {**API_REQUEST_CONFIG['filter'], 'fields': ['requested_at', 'gone_at']}},
+         'gone_at is no longer in the model'),
+        ('filter_field_of_a_relation', {'filter': {**API_REQUEST_CONFIG['filter'], 'fields': ['customer__gone_at']}},
+         'customer__gone_at is no longer in the model'),
+        ('ordering', {'ordering': ['-gone_at']}, 'gone_at is no longer in the model'),
+        ('transform_of_a_removed_field', {'ordering': ['gone_at__date']}, 'gone_at__date is no longer in the model'),
+        ('unsupported_type', {'schema': {**API_REQUEST_CONFIG['schema'], 'external_code': 'String'}},
+         'external_code has a type the archive does not support'),
+    ])
+    def test_problems(self, _, config, problem):
+        self.assertEqual(self._policy(**config).model_problems(), [problem])
+
+    def test_model_removed_from_the_project(self):
+        gone = ContentType.objects.create(app_label='example', model='gone')
+        policy = ArchivePolicy.objects.create(content_type=gone, config=API_REQUEST_CONFIG)
+
+        self.assertEqual(policy.model_problems(), ['its model is no longer in the project'])
+        self.assertEqual(policy.get_schema_fields(), list(API_REQUEST_CONFIG['schema']))

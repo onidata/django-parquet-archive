@@ -210,6 +210,10 @@ msgid "Model not found in the project."
 msgstr "Model não encontrado no projeto."
 
 #, python-format
+msgid "%(path)s is no longer in the model."
+msgstr "%(path)s não existe mais no model."
+
+#, python-format
 msgid ""
 "Rows are deleted after archiving and %(model)s has relations that prevent "
 "it: %(relations)s."

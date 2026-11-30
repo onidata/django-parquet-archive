@@ -114,7 +114,9 @@ class Migration(migrations.Migration):
 ```
 
 The `schema` types are `String`, `Int64`, `Float64`, `Boolean`, `Date`,
-`Datetime`, `Duration`, `Json` and `Decimal(precision,scale)`.
+`Datetime`, `Duration`, `Json` and `Decimal(precision,scale)`. Use the type
+the admin shows for each field in the form: a policy whose types differ from
+those of its fields is not archived (see *Changes in the model*).
 
 Each file has up to `rows_per_file` rows, which are deleted from the database
 by their primary keys right after the file is written. If a run fails halfway,
@@ -134,6 +136,34 @@ of its day, and a datetime column of a field that is now a `DateField` becomes
 its day, both in the project time zone. The admin lists the columns of the
 newest file (by the timestamp in the file name): columns added to the policy
 later show up, and are empty in older files.
+
+## Changes in the model
+
+A policy never changes by itself. When the saved policy no longer matches its
+model, that table is not archived, with an error in the log, and the other
+tables are still archived:
+
+- a saved column whose field changed type (e.g. a `DecimalField` with more
+  digits): writing with the saved type could round the values;
+- a saved column whose field is no longer in the model: a renamed field looks
+  the same as a removed one, and archiving without the column would lose its
+  data;
+- a field of the filter or of the ordering no longer in the model: saving the
+  policy, the admin asks for another one;
+- a field whose type the archive does not support;
+- the model removed from the project. In the admin the policy keeps its
+  configuration and can be deactivated.
+
+Saving the policy again in the admin, which builds it from the current fields,
+fixes it, and the admin history records who changed it. A field added to the
+model is only saved once it is selected in the policy.
+
+The archive task fails at the end with an `ArchiveError` that lists the tables
+that were not archived. A celery soft time limit is not the failure of one
+table: it stops the run right away. The database system check
+`parquet_archive.W001` warns about these policies, without stopping anything,
+in `migrate` (before the migrations), in the test runner and in
+`manage.py check --database default`.
 
 ## Index of the archive files
 

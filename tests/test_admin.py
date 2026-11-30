@@ -107,6 +107,21 @@ class ArchivePolicyAdminTest(SuperuserMixin, TestCase):
         self.assertEqual(policy.config['filter']['keep_for'], 2)
         self.assertEqual(policy.config['schema'], API_REQUEST_CONFIG['schema'])
 
+    def test_policy_of_a_model_removed_from_the_project_can_be_deactivated(self):
+        gone = ContentType.objects.create(app_label='example', model='gone')
+        policy = ArchivePolicy.objects.create(content_type=gone, config=API_REQUEST_CONFIG)
+        url = reverse('admin:parquet_archive_archivepolicy_change', args=(policy.pk,))
+
+        page = self.client.get(url)
+        response = self.client.post(url, {'_save': 'Save'})
+
+        policy.refresh_from_db()
+        self.assertContains(page, 'requested_at')
+        self.assertRedirects(response, self.changelist_url)
+        self.assertFalse(policy.active)
+        self.assertEqual(policy.config, API_REQUEST_CONFIG)
+        self.assertEqual(LogEntry.objects.get(object_id=str(policy.pk)).get_change_message(), 'Changed Active.')
+
     @patch('parquet_archive.admin.archive_tables_task')
     def test_action_archives_only_active_policies(self, archive_tables_task):
         active = create_policy()

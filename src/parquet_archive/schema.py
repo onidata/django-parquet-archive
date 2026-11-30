@@ -7,6 +7,7 @@ import polars as pl
 
 from django.conf import settings
 from django.contrib.contenttypes.fields import GenericRelation
+from django.core.exceptions import FieldDoesNotExist
 from django.db import models
 from django.db.models.constants import LOOKUP_SEP
 from django.utils import timezone
@@ -159,6 +160,25 @@ def date_field_paths(model):
         elif field.get_internal_type() in DATE_FIELD_TYPES:
             paths.append((field.name, field.verbose_name))
     return paths
+
+
+def field_of_path(model, path):
+    """
+    Field that a lookup path of the model ends at (e.g. order__cancelled_at,
+    customer_id or pk), or None when one of its fields no longer exists. What
+    follows the first field that is not a relation is a transform or a JSON
+    key (e.g. requested_at__date), and is not checked.
+    """
+    opts, field = model._meta, None
+    for name in path.split(LOOKUP_SEP):
+        try:
+            field = opts.pk if name == 'pk' else opts.get_field(name)
+        except FieldDoesNotExist:
+            return None
+        if field.related_model is None:
+            return field
+        opts = field.related_model._meta
+    return field
 
 
 def relations_blocking_delete(model):
