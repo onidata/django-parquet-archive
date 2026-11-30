@@ -11,7 +11,7 @@ from django.db.models import F, Q
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 
-from parquet_archive.schema import to_polars_schema
+from parquet_archive.schema import field_of_path, polars_type_for_field, to_polars_schema
 
 INDEXING_RETRY_AFTER = timedelta(hours=1)
 
@@ -130,6 +130,44 @@ class ArchivePolicy(models.Model):
             return None
         return field.attname
 
+    def model_problems(self):
+        """
+        What in the saved policy no longer matches its model, so its table is
+        not archived until the policy is saved again in the admin, which
+        builds it from the current fields: the model removed from the
+        project, a saved column whose field was removed, renamed or changed
+        type, a field whose type the archive does not support, or a field of
+        the filter or of the ordering removed. Empty when the policy can run.
+        """
+        model = self.content_type.model_class()
+        if model is None:
+            return ['its model is no longer in the project']
+
+        problems = []
+        # NOTE: A column of a policy created by a migration may be anything values() takes, e.g. the name of a
+        # foreign key, pk or a field of a relation
+        for column, saved_type in self.config['schema'].items():
+            field = field_of_path(model, column)
+            if field is None:
+                # NOTE: A renamed field also looks removed, and archiving without its column would lose its data
+                problems.append(f'the saved column {column} is no longer in the model')
+                continue
+            current_type = polars_type_for_field(field)
+            if current_type is None:
+                # NOTE: Fields with from_db_value (e.g. encrypted) would be archived as the decrypted object
+                problems.append(f'{column} has a type the archive does not support')
+            elif current_type != saved_type.replace(' ', ''):
+                # NOTE: Writing with the saved type could round the values (e.g. a decimal with more places)
+                problems.append(f'{column} is saved as {saved_type} but the field is now {current_type}')
+
+        # NOTE: dict.fromkeys drops the paths both in the filter and in the ordering, and ? is a random ordering
+        paths = dict.fromkeys([
+            *self.config['filter']['fields'],
+            *(item.removeprefix('-') for item in self.config['ordering'] if item != '?'),
+        ])
+        problems += [f'{path} is no longer in the model' for path in paths if field_of_path(model, path) is None]
+        return problems
+
     def get_schema_fields(self):
         """
         Schema fields in the order they are declared in the model. Postgres
@@ -137,7 +175,10 @@ class ArchivePolicy(models.Model):
         of the parquet files.
         """
         schema = self.config['schema']
-        model_fields = [field.attname for field in self.content_type.model_class()._meta.concrete_fields]
+        model = self.content_type.model_class()
+        if model is None:
+            return list(schema)
+        model_fields = [field.attname for field in model._meta.concrete_fields]
         outside_model = [field for field in schema if field not in model_fields]
         return [field for field in model_fields if field in schema] + outside_model
 

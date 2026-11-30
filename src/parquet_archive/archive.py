@@ -1,10 +1,13 @@
 import json
 import logging
 import tempfile
+import traceback
 from datetime import datetime, timezone as dt_timezone
+from functools import partial
 from uuid import UUID
 
 import polars as pl
+from celery.exceptions import SoftTimeLimitExceeded
 
 from django.conf import settings
 from django.core.files import File
@@ -22,15 +25,48 @@ logger = logging.getLogger(__name__)
 INDEX_BATCH_SIZE = 100
 
 
+class ArchiveError(Exception):
+    """Archive policies that failed, each one logged with its error."""
+
+
+def _policies(model_names=None):
+    """Policies limited by the lowercase model name (ContentType.model), e.g. ['apirequest']."""
+    policies = ArchivePolicy.objects.select_related('content_type')
+    if model_names:
+        policies = policies.filter(content_type__model__in=model_names)
+    return policies
+
+
+def _for_each_policy(policies, run, failure):
+    """
+    Runs each policy, logging and skipping the ones that fail, so one policy
+    does not stop the others, and raises ArchiveError with them at the end.
+    """
+    errors = {}
+    for policy in policies:
+        try:
+            run(policy)
+        except SoftTimeLimitExceeded:
+            # NOTE: The task must stop now: going on with the next tables, the hard time limit could kill the worker
+            # between writing a file and deleting its rows
+            raise
+        # NOTE: Any error of a policy (model changed, storage, database...) is logged with its traceback
+        except Exception as error:
+            logger.exception(failure, policy)
+            # NOTE: The error is kept until the end of the run, and its frames would keep the rows of the policy in
+            # memory (e.g. the batch of a file that could not be written)
+            traceback.clear_frames(error.__traceback__)
+            errors[str(policy)] = error
+    if errors:
+        raise ArchiveError(f'Archive policies that failed: {", ".join(errors)}.') from next(iter(errors.values()))
+
+
 def get_archive_infos(model_names=None):
     """
     Active policies in the format consumed by the archive. model_names limits
     them by the lowercase model name (ContentType.model), e.g. ['apirequest'].
     """
-    policies = ArchivePolicy.objects.filter(active=True).select_related('content_type')
-    if model_names:
-        policies = policies.filter(content_type__model__in=model_names)
-    return [policy.get_archive_info() for policy in policies]
+    return [policy.get_archive_info() for policy in _policies(model_names).filter(active=True)]
 
 
 def _write_parquet(storage, folder, info, columns):
@@ -75,34 +111,50 @@ def archive_tables(model_names=None):
     Writes the rows selected by each active policy to parquet files and
     deletes the rows of each file from the table right after writing it.
     Each file has up to rows_per_file rows, goes into the model folder in the
-    storage and is registered in ArchiveFile.
+    storage and is registered in ArchiveFile. A policy that no longer
+    matches its model (ArchivePolicy.model_problems), or that fails, is
+    logged and skipped, and ArchiveError lists them at the end.
     """
     storage = get_storage()
-    for info in get_archive_infos(model_names):
-        model = info['model']
-        folder = model_folder(model)
-        column_names = list(info['schema'])
-        json_columns = set(info['json_columns'])
-        pk = model._meta.pk.attname
-        query_fields = column_names if pk in column_names else [*column_names, pk]
+    _for_each_policy(
+        _policies(model_names).filter(active=True),
+        partial(_archive_policy, storage),
+        'Archive policy %s could not be archived.',
+    )
 
-        rows = model.objects.filter(
-            info['filter']
-        ).order_by(*info['ordering'])
 
-        columns, pks = {column: [] for column in column_names}, []
-        for row in rows.values(*query_fields).iterator(chunk_size=512):
-            for column in column_names:
-                columns[column].append(_to_parquet_value(row[column], column in json_columns))
-            pks.append(row[pk])
+def _archive_policy(storage, policy):
+    problems = policy.model_problems()
+    if problems:
+        raise ArchiveError(
+            f'Archive policy {policy} no longer matches its model, save it again in the admin: {"; ".join(problems)}.'
+        )
 
-            if len(pks) == info['rows_per_file']:
-                _write_and_delete(storage, folder, info, columns, pks)
-                columns, pks = {column: [] for column in column_names}, []
+    info = policy.get_archive_info()
+    model = info['model']
+    folder = model_folder(model)
+    column_names = list(info['schema'])
+    json_columns = set(info['json_columns'])
+    pk = model._meta.pk.attname
+    query_fields = column_names if pk in column_names else [*column_names, pk]
 
-        if pks:
-            # NOTE: The loop ended without writing the last rows
+    rows = model.objects.filter(
+        info['filter']
+    ).order_by(*info['ordering'])
+
+    columns, pks = {column: [] for column in column_names}, []
+    for row in rows.values(*query_fields).iterator(chunk_size=512):
+        for column in column_names:
+            columns[column].append(_to_parquet_value(row[column], column in json_columns))
+        pks.append(row[pk])
+
+        if len(pks) == info['rows_per_file']:
             _write_and_delete(storage, folder, info, columns, pks)
+            columns, pks = {column: [] for column in column_names}, []
+
+    if pks:
+        # NOTE: The loop ended without writing the last rows
+        _write_and_delete(storage, folder, info, columns, pks)
 
 
 def index_files(model_names=None):
@@ -110,19 +162,17 @@ def index_files(model_names=None):
     Registers in ArchiveFile the archive files that are not there yet (e.g.
     written before the index existed) and removes those that are no longer in
     the storage. Files indexed by another field (e.g. before the ordering
-    changed) are read again.
+    changed) are read again. A policy that fails is logged and skipped, and
+    ArchiveError lists them at the end.
     """
-    policies = ArchivePolicy.objects.select_related('content_type')
-    if model_names:
-        policies = policies.filter(content_type__model__in=model_names)
-    for policy in policies:
-        if policy.content_type.model_class() is None:
-            logger.warning('Archive policy %s was not indexed: its model is not in the project.', policy)
-            continue
-        _index_policy_files(policy)
+    _for_each_policy(_policies(model_names), _index_policy_files, 'The archive files of %s could not be indexed.')
 
 
 def _index_policy_files(policy):
+    if policy.content_type.model_class() is None:
+        logger.warning('Archive policy %s was not indexed: its model is not in the project.', policy)
+        return
+
     model = policy.content_type.model_class()
     index_field = policy.get_index_field()
     files = ArchiveFile.objects.filter(content_type=policy.content_type)
