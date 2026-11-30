@@ -5,11 +5,13 @@ from functools import partial
 from itertools import groupby
 from operator import attrgetter
 
+import polars as pl
+
 from django.conf import settings
 from django.contrib import admin, messages
 from django.contrib.admin import FieldListFilter
 from django.contrib.admin.options import IncorrectLookupParameters
-from django.contrib.admin.utils import display_for_field, quote, unquote
+from django.contrib.admin.utils import display_for_field, display_for_value, quote, unquote
 from django.contrib.admin.views.main import ORDER_VAR, PAGE_VAR, ChangeList
 from django.core.exceptions import FieldDoesNotExist, ObjectDoesNotExist, PermissionDenied, ValidationError
 from django.db import models, transaction
@@ -30,8 +32,8 @@ from parquet_archive.conf import get_max_files
 from parquet_archive.forms import ArchivePolicyForm
 from parquet_archive.models import ArchiveFile, ArchivePolicy
 from parquet_archive.query import (
-    READ_ERRORS, ArchiveFolder, ArchiveQuery, IndexedQuery, UnsupportedLookup, file_groups, index_range,
-    period_bounds
+    CONVERSION_ERRORS, EXTRA_COLUMNS, RAW_VALUES, READ_ERRORS, ArchiveFolder, ArchiveQuery, IndexedQuery,
+    UnsupportedLookup, file_groups, index_range, period_bounds
 )
 from parquet_archive.schema import day_of, sort_newest_first, start_of_day
 from parquet_archive.tasks import archive_tables_task, index_files_task
@@ -380,6 +382,15 @@ class ArchiveChangeList(ChangeList):
             self.queryset = self._unreadable_files(request)
             super().get_results(request)
 
+        for result in self.result_list:
+            for attname, value in getattr(result, RAW_VALUES).items():
+                # NOTE: The list shows the value kept as it is in the file with the model field, which fails for some
+                # types (e.g. text in a BooleanField), and then the value only shows up in the detail
+                try:
+                    display_for_field(value, self.lookup_opts.get_field(attname), '')
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    setattr(result, attname, None)
+
         # NOTE: Replaces select_related, which does not exist for instances read from parquet
         relations = []
         for field_name in self.list_display:
@@ -399,7 +410,7 @@ class ArchiveChangeList(ChangeList):
         )
         # NOTE: With the date of the row the detail reads only the files whose range has it
         value = getattr(result, self.index_field) if self.index_field else None
-        return f'{url}?{urlencode({"at": value.isoformat()})}' if value else url
+        return f'{url}?{urlencode({"at": value.isoformat()})}' if isinstance(value, date) else url
 
 
 class ArchiveAdminMixin:
@@ -485,7 +496,14 @@ class ArchiveAdminMixin:
         )
         try:
             frame = folder.load() if paths is None else folder.read(folder.sources(sort_newest_first(paths)))
-            query = ArchiveQuery(self.model, folder, frame).apply_lookups({'pk': [unquote(object_id)]})
+            query = ArchiveQuery(self.model, folder, frame)
+            try:
+                query = query.apply_lookups({'pk': [unquote(object_id)]})
+            except CONVERSION_ERRORS:
+                # NOTE: A primary key the field no longer converts (written before it changed type) is looked up as
+                # it is in the file, as the list links to it
+                pk_column = pl.col(self.opts.pk.attname).cast(pl.String)
+                query = ArchiveQuery(self.model, folder, frame.filter(pk_column == unquote(object_id)), query.columns)
             rows = query[:1]
         except READ_ERRORS:
             # NOTE: Like the admin with an object that no longer exists, it goes back to the list with the message
@@ -509,12 +527,19 @@ class ArchiveAdminMixin:
             'fields': [
                 (field.verbose_name, self._archive_display_value(rows[0], field))
                 for field in self.opts.concrete_fields if field.attname in query.columns
+            ] + [
+                # NOTE: Columns of fields removed from the model (or renamed) are shown with the name in the file
+                (name, display_for_value(value, self.get_empty_value_display()))
+                for name, value in getattr(rows[0], EXTRA_COLUMNS).items()
             ],
             'changelist_url': f'{changelist_url}?{urlencode(changelist_params)}',
         }
         return TemplateResponse(request, 'admin/parquet_archive/detail.html', context)
 
     def _archive_display_value(self, row, field):
+        raw_values = getattr(row, RAW_VALUES)
+        if field.attname in raw_values:
+            return display_for_value(raw_values[field.attname], self.get_empty_value_display())
         value = getattr(row, field.attname)
         if field.is_relation and value is not None:
             try:

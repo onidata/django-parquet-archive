@@ -6,16 +6,19 @@ from datetime import date, datetime, timedelta, timezone as dt_timezone
 from functools import reduce
 
 import polars as pl
+import polars.selectors as cs
 
 from django.conf import settings
-from django.core.exceptions import FieldDoesNotExist
+from django.core.exceptions import FieldDoesNotExist, ValidationError
+from django.db import models
 from django.db.models.constants import LOOKUP_SEP
 from django.utils import timezone
 from django.utils.text import smart_split, unescape_string_literal
 
 from parquet_archive.conf import get_storage
 from parquet_archive.schema import (
-    index_value, model_folder, polars_type_for_field, sort_newest_first, to_polars_schema
+    DECIMAL_TYPE_REGEX, index_value, model_folder, polars_type_for_field, sort_newest_first, start_of_day,
+    to_polars_schema
 )
 
 try:
@@ -74,6 +77,21 @@ FILE_COLUMN = '_parquet_archive_file'
 # NOTE: A missing or unreadable file fails with OSError in the Django storage and with a polars error on S3
 READ_ERRORS = (OSError, pl.exceptions.PolarsError)
 
+# NOTE: Errors of a model field converting a value written before the field changed type
+CONVERSION_ERRORS = (ValidationError, ValueError, TypeError)
+
+# NOTE: Attributes of the instances read from the archive (see ArchiveQuery._instances)
+RAW_VALUES = '_parquet_archive_raw_values'
+EXTRA_COLUMNS = '_parquet_archive_extra_columns'
+
+# NOTE: Columns with the text of fields that are now a number or a boolean (see ArchiveFolder._align_types)
+RAW_TEXT_PREFIX = '_parquet_archive_text:'
+
+# NOTE: Text that BooleanField.to_python accepts, and the text polars writes for a boolean
+BOOLEAN_TEXT = {
+    'true': True, 'True': True, 't': True, '1': True, 'false': False, 'False': False, 'f': False, '0': False
+}
+
 
 class UnsupportedLookup(Exception):
     """Admin lookup that cannot be applied to the archive columns."""
@@ -127,34 +145,83 @@ class ArchiveFolder:
 
     def read(self, sources):
         """
-        LazyFrame of the files, with the source of each row in FILE_COLUMN. On
-        S3 polars reads straight from the bucket (the source is the URL), only
-        the parts the query needs. Other storages (e.g. in tests) open the
-        files through the Django storage.
+        LazyFrame of the files, with the source of each row in FILE_COLUMN.
+        Each file is read with its own column types, joined into a type that
+        fits all of them (e.g. the decimal with more digits, or text), so the
+        files written before a field changed type are still read. With a
+        schema the frame has exactly its columns, empty in the files without
+        them. On S3 polars reads straight from the bucket (the source is the
+        URL), only the parts the query needs. Other storages (e.g. in tests)
+        open the files through the Django storage.
         """
         if not sources:
-            return pl.LazyFrame(schema={**(self.schema or _model_schema(self.model)), FILE_COLUMN: pl.String})
-        if self.is_s3:
-            return pl.scan_parquet(
-                sources,
-                storage_options=_s3_storage_options(self.storage),
-                schema=self.schema,
-                missing_columns='insert',
-                extra_columns='ignore',
-                include_file_paths=FILE_COLUMN,
+            return self._align_types(
+                pl.LazyFrame(schema={**(self.schema or _model_schema(self.model)), FILE_COLUMN: pl.String})
             )
 
-        frames = []
-        for source in sources:
-            with self.storage.open(f'{self.folder}/{source}', 'rb') as parquet_file:
-                frame = pl.read_parquet(parquet_file)
-            if self.schema is not None:
-                frame = frame.select(
-                    pl.col(name) if name in frame.columns else pl.lit(None, dtype).alias(name)
-                    for name, dtype in self.schema.items()
-                )
-            frames.append(frame.with_columns(pl.lit(source).alias(FILE_COLUMN)))
-        return pl.concat(frames, how='diagonal_relaxed').lazy()
+        frames = [self._align_types(self._read_file(source)) for source in sources]
+        if self.schema is None:
+            return pl.concat(frames, how='diagonal_relaxed')
+        schema = {**self.schema, FILE_COLUMN: pl.String}
+        # NOTE: The empty frame makes every column of the schema exist, without forcing its types on the files. It is
+        # aligned too: in a file where a datetime column has no value polars writes it without time zone
+        empty = self._align_types(pl.LazyFrame(schema=schema))
+        return pl.concat([empty, *frames], how='diagonal_relaxed').select(*schema, cs.starts_with(RAW_TEXT_PREFIX))
+
+    def _read_file(self, source):
+        if self.is_s3:
+            return pl.scan_parquet(
+                source, storage_options=_s3_storage_options(self.storage), include_file_paths=FILE_COLUMN
+            )
+        with self.storage.open(f'{self.folder}/{source}', 'rb') as parquet_file:
+            frame = pl.read_parquet(parquet_file)
+        return frame.with_columns(pl.lit(source).alias(FILE_COLUMN)).lazy()
+
+    def _align_types(self, frame):
+        """
+        Aligns the columns of a file to the current fields of the model, so
+        the files written before a field changed type join the newer ones in
+        the type of the field:
+        - a date column of a field that is now a DateTimeField becomes the
+          start of its day, and a datetime column of a field that is now a
+          DateField becomes its day, both in the project time zone;
+        - text in a field that is now a number or a boolean becomes that type,
+          empty where it does not convert, and is kept in a RAW_TEXT_PREFIX
+          column (see ArchiveQuery._instances);
+        - a datetime column without time zone holds UTC, like in the index
+          (see archive._stats_value): polars writes a datetime column without
+          any value in the file without time zone;
+        - columns that are no longer fields of the model become text (when
+          polars converts their type), only shown in the detail.
+        """
+        fields = self.model._meta.concrete_fields
+        attnames = [field.attname for field in fields]
+        date_fields = [
+            field.attname for field in fields
+            if isinstance(field, models.DateField) and not isinstance(field, models.DateTimeField)
+        ]
+        datetime_fields = [field.attname for field in fields if isinstance(field, models.DateTimeField)]
+
+        # NOTE: Only the types polars casts to text: a removed DurationField (or a list, binary...) keeps its type
+        castable_to_text = cs.numeric() | cs.boolean() | cs.date() | cs.datetime() | cs.time() | cs.string()
+        expressions = [(cs.exclude(*attnames, FILE_COLUMN) & castable_to_text).cast(pl.String)]
+        if datetime_fields:
+            expressions.append((cs.by_name(datetime_fields, require_all=False) & cs.date()).map_batches(
+                _start_of_days, return_dtype=_datetime_type(), is_elementwise=True
+            ))
+        if date_fields:
+            expressions.append((cs.by_name(date_fields, require_all=False) & cs.datetime()).map_batches(
+                _days, return_dtype=pl.Date, is_elementwise=True
+            ))
+        other_fields = [attname for attname in attnames if attname not in date_fields]
+        if settings.USE_TZ:
+            expressions.append(
+                (cs.by_name(other_fields, require_all=False) & cs.datetime(time_zone=None)).dt.replace_time_zone('UTC')
+            )
+        for dtype, names in _number_and_boolean_fields(fields).items():
+            text = cs.by_name(names, require_all=False) & cs.string()
+            expressions += [text.name.prefix(RAW_TEXT_PREFIX), _from_text(text, dtype)]
+        return frame.with_columns(*expressions)
 
 
 RANGE_LOOKUPS = ('', 'exact', 'gt', 'gte', 'lt', 'lte')
@@ -231,6 +298,51 @@ def _model_schema(model):
     return to_polars_schema({
         field.attname: polars_type_for_field(field) or 'String' for field in model._meta.concrete_fields
     })
+
+
+def _datetime_type():
+    return pl.Datetime('us', 'UTC') if settings.USE_TZ else pl.Datetime('us')
+
+
+def _start_of_days(dates):
+    """
+    Start of each day of a Date series with schema.start_of_day, the same as
+    the index: Python's time zone database, which may differ from polars' one.
+    """
+    starts = {}
+    for day in dates.drop_nulls().unique().to_list():
+        start = start_of_day(day)
+        starts[day] = start.astimezone(dt_timezone.utc) if timezone.is_aware(start) else start
+    return dates.replace_strict(starts, default=None, return_dtype=_datetime_type())
+
+
+def _number_and_boolean_fields(fields):
+    """Fields that are now a number or a boolean, but the primary key, by polars type."""
+    type_names = {}
+    for field in fields:
+        type_name = polars_type_for_field(field) or ''
+        is_number_or_boolean = type_name in ('Int64', 'Float64', 'Boolean') or DECIMAL_TYPE_REGEX.match(type_name)
+        if is_number_or_boolean and not field.primary_key:
+            type_names[field.attname] = type_name
+    grouped = {}
+    for attname, dtype in to_polars_schema(type_names).items():
+        grouped.setdefault(dtype, []).append(attname)
+    return grouped
+
+
+def _from_text(text, dtype):
+    if dtype == pl.Boolean:
+        return text.replace_strict(BOOLEAN_TEXT, default=None, return_dtype=pl.Boolean)
+    return text.cast(dtype, strict=False)
+
+
+def _days(datetimes):
+    """Day of each datetime of a series in the project time zone, the same as schema.day_of."""
+    if datetimes.dtype.time_zone is None:
+        if not settings.USE_TZ:
+            return datetimes.dt.date()
+        datetimes = datetimes.dt.replace_time_zone('UTC')
+    return datetimes.dt.convert_time_zone(timezone.get_default_timezone_name()).dt.date()
 
 
 def _s3_storage_options(storage):
@@ -405,20 +517,53 @@ class ArchiveQuery:
 
     @staticmethod
     def _from_parquet_value(field, value):
-        if value is not None and field.get_internal_type() == 'JSONField':
+        if value is None:
+            return None
+        if field.get_internal_type() == 'JSONField':
             return json.loads(value)
         return field.to_python(value)
 
+    def _field_value(self, field, row):
+        """Value of the field in the row, and the value as it is in the file when the field no longer converts it."""
+        # NOTE: Fields outside the archive stay None, otherwise the model would fill in the default
+        value = row.get(field.attname)
+        text = row.get(RAW_TEXT_PREFIX + field.attname)
+        if value is None and text is not None:
+            # NOTE: Text that did not convert to the current type of the field (see ArchiveFolder._align_types)
+            return None, text
+        try:
+            return self._from_parquet_value(field, value), None
+        except CONVERSION_ERRORS:
+            return None, value
+
     def _instances(self, data_frame):
-        # NOTE: Fields outside the archive stay None, otherwise the model would fill in the default (e.g. timezone.now)
+        """
+        Unsaved model instances of the rows. A value the model field no
+        longer converts (written before the field changed type) is kept as it
+        is in the file, in RAW_VALUES and in the field itself, except for
+        relations (it would be looked up in the related table). Columns that
+        are not fields of the model are in EXTRA_COLUMNS.
+        """
         fields = self.model._meta.concrete_fields
-        return [
-            self.model(**{
-                field.attname: self._from_parquet_value(field, row[field.attname]) if field.attname in row else None
-                for field in fields
+        attnames = {field.attname for field in fields}
+        instances = []
+        for row in data_frame.iter_rows(named=True):
+            values, raw_values = {}, {}
+            for field in fields:
+                value, raw_value = self._field_value(field, row)
+                if raw_value is not None:
+                    raw_values[field.attname] = raw_value
+                    value = None if field.is_relation else raw_value
+                values[field.attname] = value
+
+            instance = self.model(**values)
+            setattr(instance, RAW_VALUES, raw_values)
+            setattr(instance, EXTRA_COLUMNS, {
+                name: value for name, value in row.items()
+                if name not in attnames and name != FILE_COLUMN and not name.startswith(RAW_TEXT_PREFIX)
             })
-            for row in data_frame.iter_rows(named=True)
-        ]
+            instances.append(instance)
+        return instances
 
     def count(self):
         if self._count is None:
@@ -446,9 +591,14 @@ class ArchiveQuery:
         keys = self.frame.select(pk, FILE_COLUMN).slice(start, length).collect(engine='streaming')
         if keys.is_empty():
             return []
-        # NOTE: Reading uses the schema of the first file, so the newest comes first, as in the first step
         sources = sort_newest_first(keys[FILE_COLUMN].unique())
-        rows = self.folder.read(sources).filter(pl.col(pk).is_in(keys[pk].implode())).collect(engine='streaming')
+        # NOTE: The page reads fewer files, so the type of the primary key may be narrower than in the first step
+        rows = (
+            self.folder.read(sources)
+            .with_columns(pl.col(pk).cast(keys.schema[pk]))
+            .filter(pl.col(pk).is_in(keys[pk].implode()))
+            .collect(engine='streaming')
+        )
         return self._instances(keys.join(rows, on=[pk, FILE_COLUMN], how='left', maintain_order='left'))
 
     def _clone(self):
@@ -480,7 +630,8 @@ class IndexedQuery:
 
     def _query(self, group):
         sources = sort_newest_first(self.folder.sources(file.path for file in group.files))
-        query = ArchiveQuery(self.model, self.folder, self.folder.read(sources), self.columns)
+        # NOTE: The lookups take the types of the files of the group, which may differ from the newest file's
+        query = ArchiveQuery(self.model, self.folder, self.folder.read(sources))
         return query.apply_lookups(self.lookups).sort(self.ordering)
 
     def _is_inside_the_period(self, group):

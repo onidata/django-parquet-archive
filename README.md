@@ -126,9 +126,14 @@ Files are stored as `<lowercase model name>/<UTC timestamp>_<uuid>.parquet`,
 and each one is registered in the index of the archive files right after it
 is written.
 
-Queries read files from newest to oldest (by the timestamp in the file name),
-and the schema of the first file applies to all of them: columns added to the
-policy later show up, and are empty in older files.
+Each file is read with its own column types, and the files of a page are
+joined into a type that fits all of them (for example, the decimal with more
+digits, or text), so the files written before a field changed type are still
+read. A date column of a field that is now a `DateTimeField` becomes the start
+of its day, and a datetime column of a field that is now a `DateField` becomes
+its day, both in the project time zone. The admin lists the columns of the
+newest file (by the timestamp in the file name): columns added to the policy
+later show up, and are empty in older files.
 
 ## Index of the archive files
 
@@ -180,6 +185,15 @@ link of each row opens a read-only detail page.
 Disabled in the archive: actions, custom filters (`SimpleListFilter`),
 facets and `date_hierarchy`. Filters and search fields that do not exist in
 the parquet files are ignored with a warning on the page.
+
+Text in a field that is now a number or a boolean (written before the field
+changed type) is converted to it, so filters and ordering compare numbers; the
+primary key is the exception, and stays text when some file has it as text. A
+value that the model field does not convert (e.g. `abc` in a field that is now
+an integer) is shown as it is in the file, or left empty in the list when the
+field cannot show it (e.g. text in a `BooleanField`, or in a foreign key). The
+detail of the row shows these values as they are in the file, and also the
+columns of fields removed from the model, as text.
 
 In tables with an index field, each page reads only the files it needs:
 

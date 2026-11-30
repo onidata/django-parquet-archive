@@ -98,8 +98,7 @@ def sort_newest_first(files):
     """
     Timestamped files from newest to oldest, followed by files without a
     timestamp in the name, by file name and regardless of the day subfolder.
-    Reading uses the schema of the first file, so columns added to the policy
-    later still show up in queries.
+    The admin lists the columns of the first one, the newest.
     """
     files = sorted(files, key=posixpath.basename)
     timestamped = [file for file in reversed(files) if TIMESTAMPED_FILE_REGEX.match(posixpath.basename(file))]

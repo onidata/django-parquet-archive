@@ -260,6 +260,18 @@ class IndexFilesTest(ArchiveStorageMixin, TestCase):
             ('20250101T000000_naive.parquet', 1, 'requested_at', requested_at, requested_at), self._registered()
         )
 
+    def test_reads_the_files_with_other_column_types_in_the_same_batch(self):
+        self._save_parquet('20250101T000000_naive.parquet', {
+            'id': ['x'], 'requested_at': [datetime(2025, 1, 10, 12)], 'status_code': ['abc']
+        })
+        ArchiveFile.objects.all().delete()
+
+        with patch.object(archive, '_read_file_stats', wraps=archive._read_file_stats) as read_file_stats:
+            index_files()
+
+        self.assertEqual(read_file_stats.call_count, 1)
+        self.assertEqual(len(self._registered()), len(self.registered) + 1)
+
     def test_skips_and_logs_the_file_that_cannot_be_read(self):
         get_storage().save('apirequest/20250101T000000_broken.parquet', ContentFile(b'not a parquet file'))
         ArchiveFile.objects.all().delete()
