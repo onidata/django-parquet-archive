@@ -577,7 +577,8 @@ class ArchivePolicyAdmin(admin.ModelAdmin):
         return request.user.is_superuser
 
     def get_fieldsets(self, request, obj=None):
-        if obj and not self.has_change_permission(request, obj):
+        # NOTE: Without the model (removed from the project) the configuration is kept and only active can change
+        if obj and (not self.has_change_permission(request, obj) or obj.content_type.model_class() is None):
             return ((None, {'fields': ('content_type', 'active', 'get_config', 'indexed_at')}),)
         return super().get_fieldsets(request, obj)
 

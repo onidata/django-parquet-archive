@@ -135,6 +135,27 @@ class ArchivePolicyFormTest(TestCase):
             form.initial['columns'], [field for field in API_REQUEST_CONFIG['schema'] if field != 'id']
         )
 
+    def test_saving_again_rejects_the_saved_date_field_and_ordering_no_longer_in_the_model(self):
+        policy = create_policy(config={
+            **API_REQUEST_CONFIG, 'filter': {**API_REQUEST_CONFIG['filter'], 'fields': ['gone_at']},
+            'ordering': ['-gone_at'],
+        })
+        form = ArchivePolicyForm(instance=policy, data=self._form_data(date_fields=['gone_at'], ordering='-gone_at'))
+
+        self.assertFalse(form.is_valid())
+        self.assertEqual(form.errors['date_fields'], ['gone_at is no longer in the model.'])
+        self.assertEqual(form.errors['ordering'], ['gone_at is no longer in the model.'])
+
+    def test_saving_again_fixes_a_changed_type_and_a_removed_column(self):
+        policy = create_policy(config={
+            **API_REQUEST_CONFIG,
+            'schema': {**API_REQUEST_CONFIG['schema'], 'amount': 'Decimal(10,2)', 'gone': 'String'},
+        })
+        form = ArchivePolicyForm(instance=policy, data=self._form_data(columns=['requested_at', 'amount']))
+
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertEqual(form.save().model_problems(), [])
+
     def test_editing_keeps_saved_date_field_and_ordering_outside_the_choices(self):
         policy = create_policy(config={
             **API_REQUEST_CONFIG,

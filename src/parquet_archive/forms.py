@@ -5,7 +5,9 @@ from django.contrib.contenttypes.models import ContentType
 from django.utils.translation import gettext, gettext_lazy as _
 
 from parquet_archive.models import ArchivePolicy
-from parquet_archive.schema import date_field_paths, polars_type_for_field, relations_blocking_delete
+from parquet_archive.schema import date_field_paths, field_of_path, polars_type_for_field, relations_blocking_delete
+
+CONFIGURATION_FIELDS = ('date_fields', 'keep_for', 'unit', 'rows_per_file', 'ordering', 'columns')
 
 
 class SearchableSelect(forms.Select):
@@ -108,6 +110,12 @@ class ArchivePolicyForm(forms.ModelForm):
         else:
             self._build_choices(model)
 
+        if model is None and self.instance.pk:
+            # NOTE: The model was removed from the project: the configuration is kept and only active can change, so
+            # the history of the admin does not record the configuration fields as changed
+            for field_name in CONFIGURATION_FIELDS:
+                del self.fields[field_name]
+
     def _get_selected_model(self):
         if self.instance.pk:
             return self.instance.content_type.model_class()
@@ -169,7 +177,8 @@ class ArchivePolicyForm(forms.ModelForm):
         content_type_error_field = 'content_type' if 'content_type' in self.fields else None
         model = content_type.model_class()
         if model is None:
-            self.add_error(content_type_error_field, gettext('Model not found in the project.'))
+            if not self.instance.pk:
+                self.add_error(content_type_error_field, gettext('Model not found in the project.'))
             return cleaned_data
 
         relations = relations_blocking_delete(model)
@@ -180,7 +189,17 @@ class ArchivePolicyForm(forms.ModelForm):
                 % {'model': model._meta.label, 'relations': ', '.join(relations)}
             )
 
-        ordering_field = (cleaned_data.get('ordering') or '').split(',')[0].removeprefix('-')
+        # NOTE: The saved paths stay in the choices (see _build_choices), so one whose field left the model is rejected
+        # here, otherwise saving the policy again would keep it
+        orderings = [
+            item.removeprefix('-') for item in (cleaned_data.get('ordering') or '').split(',') if item not in ('', '?')
+        ]
+        for field_name, paths in (('date_fields', cleaned_data.get('date_fields', [])), ('ordering', orderings)):
+            for path in paths:
+                if field_of_path(model, path) is None:
+                    self.add_error(field_name, gettext('%(path)s is no longer in the model.') % {'path': path})
+
+        ordering_field = orderings[0] if orderings else ''
         cleaned_data['schema'] = self._build_schema(model, [ordering_field, *cleaned_data.get('columns', [])])
         return cleaned_data
 
@@ -201,6 +220,10 @@ class ArchivePolicyForm(forms.ModelForm):
         return schema
 
     def save(self, commit=True):
+        # NOTE: Without the schema (see clean) the model was removed from the project and the configuration is kept
+        if 'schema' not in self.cleaned_data:
+            return super().save(commit=commit)
+
         self.instance.config = {
             'rows_per_file': self.cleaned_data['rows_per_file'],
             'filter': {
