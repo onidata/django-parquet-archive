@@ -620,6 +620,48 @@ class ArchiveAdminIndexTest(SuperuserMixin, ArchivedRequestsMixin, TestCase):
         self.assertEqual(self._ids(back), [self.old_requests[0].id])
         self.assertEqual(back.context['cl'].archive_period, (self.days[0], self.days[0]))
 
+    def test_lists_and_details_the_values_written_before_fields_changed_type(self):
+        pk, day = uuid4(), self.days[0] - timedelta(days=10)
+        file = io.BytesIO()
+        pl.DataFrame({
+            'id': [str(pk)],
+            'requested_at': [timezone.make_aware(datetime.combine(day, time(12))).astimezone(dt_timezone.utc)],
+            'status_code': ['abc'],
+            'headers': ['timeout error'],
+            'success': ['maybe'],
+            'customer_id': ['abc'],
+            'removed_field': ['old value'],
+        }).write_parquet(file)
+        get_storage().save('apirequest/20990101T000000_old_types.parquet', file)
+        index_files()
+
+        response = self.client.get(self.url, self._period(day, day))
+        row = response.context['cl'].result_list[0]
+        detail = self.client.get(response.context['cl'].url_for_result(row))
+
+        self.assertEqual(self._ids(response), [pk])
+        self.assertEqual((row.status_code, row.success, row.customer_id), ('abc', None, None))
+        for value in ('abc', 'timeout error', 'maybe', 'Removed_field', 'old value'):
+            with self.subTest(value=value):
+                self.assertContains(detail, value)
+
+    def test_detail_of_a_row_whose_primary_key_the_field_no_longer_converts(self):
+        day = self.days[0] - timedelta(days=10)
+        file = io.BytesIO()
+        pl.DataFrame({
+            'id': ['legacy-1'],
+            'requested_at': [timezone.make_aware(datetime.combine(day, time(12))).astimezone(dt_timezone.utc)],
+            'url': ['https://legacy.example/'],
+        }).write_parquet(file)
+        get_storage().save(f'apirequest/{uuid4()}.parquet', file)
+        index_files()
+
+        cl = self.client.get(self.url, self._period(day, day)).context['cl']
+        detail = self.client.get(cl.url_for_result(cl.result_list[0]))
+
+        self.assertEqual(cl.result_list[0].id, 'legacy-1')
+        self.assertContains(detail, 'https://legacy.example/')
+
     def test_detail_without_or_with_invalid_date_returns_404(self):
         detail_url = reverse('admin:example_apirequest_archive', args=(quote(self.old_requests[0].pk),))
 

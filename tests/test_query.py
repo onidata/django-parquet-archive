@@ -1,9 +1,10 @@
 import io
 import posixpath
 import tempfile
-from datetime import datetime, timedelta, timezone as dt_timezone
+from datetime import date, datetime, timedelta, timezone as dt_timezone
+from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import call, patch
 from uuid import uuid4
 
 import polars as pl
@@ -19,9 +20,10 @@ from parquet_archive.archive import archive_tables, index_files
 from parquet_archive.conf import get_storage
 from parquet_archive.models import ArchiveFile
 from parquet_archive.query import (
-    FILE_COLUMN, ArchiveFolder, ArchiveQuery, FileGroup, IndexedQuery, UnsupportedLookup, _s3_storage_options,
-    file_groups, period_bounds
+    EXTRA_COLUMNS, FILE_COLUMN, RAW_VALUES, ArchiveFolder, ArchiveQuery, FileGroup, IndexedQuery, UnsupportedLookup,
+    _s3_storage_options, file_groups, period_bounds
 )
+from parquet_archive.schema import start_of_day
 from tests.base import API_REQUEST_CONFIG, ArchivedRequestsMixin, ArchiveStorageMixin, create_policy
 from tests.example.models import ApiRequest, Customer
 
@@ -191,7 +193,11 @@ class FakeS3Storage:
         return self.FOLDERS[folder]
 
 
-@patch('parquet_archive.query.pl.scan_parquet')
+def scanned_file(source, **kwargs):
+    return pl.LazyFrame({'id': [str(uuid4())], FILE_COLUMN: [source]})
+
+
+@patch('parquet_archive.query.pl.scan_parquet', side_effect=scanned_file)
 @patch('parquet_archive.query.get_storage', FakeS3Storage)
 @patch('parquet_archive.query.S3Boto3Storage', FakeS3Storage)
 class ArchiveFolderS3Test(TestCase):
@@ -209,30 +215,27 @@ class ArchiveFolderS3Test(TestCase):
     def test_s3_options_leave_the_region_to_polars_when_the_storage_has_none(self, scan_parquet):
         self.assertNotIn('aws_region', _s3_storage_options(FakeS3Storage()))
 
-    def test_reads_the_parquets_of_the_folder_and_subfolders_straight_from_the_bucket(self, scan_parquet):
-        ArchiveFolder(ApiRequest).load()
+    def test_reads_each_parquet_of_the_folder_and_subfolders_straight_from_the_bucket(self, scan_parquet):
+        frame = ArchiveFolder(ApiRequest).load().collect()
 
-        scan_parquet.assert_called_once_with(
-            [
-                's3://bucket/prefix/apirequest/requested_at=2025-01-01/20260926T000000_c.parquet',
-                's3://bucket/prefix/apirequest/requested_at=2026-01-01/20260101T000000_a.parquet',
-                's3://bucket/prefix/apirequest/b.parquet',
-            ],
-            storage_options=_s3_storage_options(FakeS3Storage()),
-            schema=None,
-            missing_columns='insert',
-            extra_columns='ignore',
-            include_file_paths=FILE_COLUMN,
-        )
+        sources = [
+            's3://bucket/prefix/apirequest/requested_at=2025-01-01/20260926T000000_c.parquet',
+            's3://bucket/prefix/apirequest/requested_at=2026-01-01/20260101T000000_a.parquet',
+            's3://bucket/prefix/apirequest/b.parquet',
+        ]
+        self.assertEqual(scan_parquet.call_args_list, [
+            call(source, storage_options=_s3_storage_options(FakeS3Storage()), include_file_paths=FILE_COLUMN)
+            for source in sources
+        ])
+        self.assertEqual(frame[FILE_COLUMN].to_list(), sources)
 
-    def test_reads_with_the_given_schema(self, scan_parquet):
-        schema = {'id': pl.String, 'status_code': pl.Int64}
-        folder = ArchiveFolder(ApiRequest, schema)
+    def test_reads_with_the_columns_of_the_given_schema(self, scan_parquet):
+        folder = ArchiveFolder(ApiRequest, {'id': pl.String, 'status_code': pl.Int64})
 
-        folder.read(folder.sources(['b.parquet']))
+        frame = folder.read(folder.sources(['b.parquet'])).collect()
 
-        self.assertEqual(scan_parquet.call_args.args[0], ['s3://bucket/prefix/apirequest/b.parquet'])
-        self.assertEqual(scan_parquet.call_args.kwargs['schema'], schema)
+        self.assertEqual(frame.columns, ['id', 'status_code', FILE_COLUMN])
+        self.assertEqual(frame['status_code'].to_list(), [None])
 
 
 @patch('parquet_archive.query._s3_storage_options', return_value=None)
@@ -254,6 +257,185 @@ class S3PageTest(SimpleTestCase):
 
             for _ in range(10):
                 self.assertEqual([row.status_code for row in query[0:6]], [None, 200, None, 404, None, 500])
+
+
+@patch('parquet_archive.query._s3_storage_options', return_value=None)
+@patch('parquet_archive.query.get_storage', FakeS3Storage)
+@patch('parquet_archive.query.S3Boto3Storage', FakeS3Storage)
+class ChangedColumnTypesTest(SimpleTestCase):
+    """Files written before a field changed type, read through the S3 branch over local files."""
+
+    def setUp(self):
+        super().setUp()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = directory.name
+        self.old_id, self.new_id = uuid4(), uuid4()
+
+    def _write(self, name, pk, columns, schema):
+        path = f'{self.directory}/{name}.parquet'
+        pl.DataFrame({'id': [str(pk)], **columns}, schema={'id': pl.String, **schema}).write_parquet(path)
+        return path
+
+    def _write_old_and_new(self, column, old, new):
+        """Old and new files with the column, each value with its type: (value, polars type)."""
+        return (
+            self._write('20250101T000000_old', self.old_id, {column: [old[0]]}, {column: old[1]}),
+            self._write('20260101T000000_new', self.new_id, {column: [new[0]]}, {column: new[1]}),
+        )
+
+    def _query(self, paths, schema_of=None):
+        """Query over the files with the columns of the newest one, like the admin."""
+        folder = ArchiveFolder(ApiRequest, pl.read_parquet_schema(schema_of or paths[-1]))
+        return ArchiveQuery(ApiRequest, folder, folder.read(paths))
+
+    def _rows(self, query):
+        return {row.id: row for row in query}
+
+    def test_decimal_with_more_digits_in_the_older_files(self, _):
+        paths = self._write_old_and_new(
+            'amount', (Decimal('123456789012345.50'), pl.Decimal(17, 2)), (Decimal('1.50'), pl.Decimal(14, 2))
+        )
+        query = self._query(paths)
+
+        rows = self._rows(query)
+
+        self.assertEqual(rows[self.old_id].amount, Decimal('123456789012345.50'))
+        self.assertEqual(rows[self.new_id].amount, Decimal('1.50'))
+        self.assertEqual(query.apply_lookups({'amount__gte': ['100']}).count(), 1)
+
+    def test_text_in_the_older_files_of_a_field_that_is_now_a_number(self, _):
+        text_id = uuid4()
+        old = self._write('20250101T000000_old', self.old_id, {'status_code': ['200']}, {'status_code': pl.String})
+        text = self._write('20250201T000000_text', text_id, {'status_code': ['abc']}, {'status_code': pl.String})
+        new = self._write('20260101T000000_new', self.new_id, {'status_code': [50]}, {'status_code': pl.Int64})
+        query = self._query([old, text, new])
+
+        rows = self._rows(query)
+
+        self.assertEqual((rows[self.old_id].status_code, rows[self.new_id].status_code), (200, 50))
+        self.assertEqual(rows[text_id].status_code, 'abc')
+        self.assertEqual(getattr(rows[text_id], RAW_VALUES), {'status_code': 'abc'})
+        self.assertEqual([row.status_code for row in query.apply_lookups({'status_code__gte': ['100']})], [200])
+        self.assertEqual([row.status_code for row in query.sort(['status_code'])], [50, 200, 'abc'])
+        self.assertEqual(self._query([old], schema_of=new).apply_lookups({'status_code': ['200']}).count(), 1)
+
+    def test_text_in_the_older_files_of_a_field_that_is_now_a_boolean(self, _):
+        text_id = uuid4()
+        old = self._write('20250101T000000_old', self.old_id, {'success': ['true']}, {'success': pl.String})
+        text = self._write('20250201T000000_text', text_id, {'success': ['maybe']}, {'success': pl.String})
+        new = self._write('20260101T000000_new', self.new_id, {'success': [True]}, {'success': pl.Boolean})
+        query = self._query([old, text, new])
+
+        rows = self._rows(query)
+
+        self.assertEqual((rows[self.old_id].success, rows[self.new_id].success), (True, True))
+        self.assertEqual(getattr(rows[text_id], RAW_VALUES), {'success': 'maybe'})
+        self.assertEqual(query.apply_lookups({'success__exact': ['1']}).count(), 2)
+
+    def test_duration_column_of_a_field_removed_from_the_model(self, _):
+        old, new = self._write_old_and_new(
+            'waited', (timedelta(seconds=2), pl.Duration('us')), (timedelta(seconds=3), pl.Duration('us'))
+        )
+        folder = ArchiveFolder(ApiRequest)
+
+        listed = self._rows(self._query([old, new]))
+        detailed = self._rows(ArchiveQuery(ApiRequest, folder, folder.read([old, new])))
+
+        self.assertEqual(set(listed), {self.old_id, self.new_id})
+        self.assertEqual(getattr(detailed[self.old_id], EXTRA_COLUMNS), {'waited': timedelta(seconds=2)})
+
+    def test_datetime_column_of_a_field_removed_from_the_model(self, _):
+        empty_id = uuid4()
+        old = self._write(
+            '20250101T000000_old', self.old_id, {'cancelled_at': [utc(2025, 1, 1, 12)]},
+            {'cancelled_at': pl.Datetime('us', 'UTC')}
+        )
+        empty = self._write('20250201T000000_empty', empty_id, {'cancelled_at': [None]}, {'cancelled_at': pl.Datetime})
+        new = self._write('20260101T000000_new', self.new_id, {'status_code': [200]}, {'status_code': pl.Int64})
+        folder = ArchiveFolder(ApiRequest)
+
+        listed = self._rows(self._query([old, empty, new]))
+        detailed = self._rows(ArchiveQuery(ApiRequest, folder, folder.read([old, empty, new])))
+
+        self.assertEqual(set(listed), {self.old_id, empty_id, self.new_id})
+        self.assertIn('2025-01-01 12:00:00', getattr(detailed[self.old_id], EXTRA_COLUMNS)['cancelled_at'])
+        self.assertEqual(getattr(detailed[empty_id], EXTRA_COLUMNS), {'cancelled_at': None})
+
+    def test_date_in_the_older_files_of_a_field_that_is_now_a_datetime(self, _):
+        day, daylight_saving_time_start = date(2025, 1, 10), date(2018, 11, 4)
+        old = self._write('20250101T000000_old', self.old_id, {'requested_at': [day]}, {'requested_at': pl.Date})
+        oldest = self._write(
+            '20180101T000000_oldest', uuid4(), {'requested_at': [daylight_saving_time_start]}, {'requested_at': pl.Date}
+        )
+        new = self._write(
+            '20260101T000000_new', self.new_id, {'requested_at': [utc(2026, 1, 1, 12)]},
+            {'requested_at': pl.Datetime('us', 'UTC')}
+        )
+
+        rows = self._query([old, oldest, new]).sort(['requested_at'])
+
+        self.assertEqual([row.requested_at for row in rows], [
+            start_of_day(daylight_saving_time_start).astimezone(dt_timezone.utc),
+            start_of_day(day).astimezone(dt_timezone.utc),
+            utc(2026, 1, 1, 12),
+        ])
+
+    def test_datetime_in_the_older_files_of_a_field_that_is_now_a_date(self, _):
+        old, new = self._write_old_and_new(
+            'reference_date', (utc(2025, 1, 1, 1, 30), pl.Datetime('us', 'UTC')), (date(2026, 1, 1), pl.Date)
+        )
+
+        rows = self._rows(self._query([old, new]))
+
+        self.assertEqual(rows[self.old_id].reference_date, date(2024, 12, 31))
+        self.assertEqual(rows[self.new_id].reference_date, date(2026, 1, 1))
+
+    def test_datetime_without_time_zone_in_the_older_files_is_utc(self, _):
+        old, new = self._write_old_and_new(
+            'requested_at', (datetime(2025, 1, 10, 12), pl.Datetime('us')),
+            (utc(2026, 1, 1, 12), pl.Datetime('us', 'UTC'))
+        )
+
+        rows = self._rows(self._query([old, new]))
+
+        self.assertEqual(rows[self.old_id].requested_at, utc(2025, 1, 10, 12))
+
+    def test_newest_file_without_any_value_in_a_datetime_column(self, _):
+        old, new = self._write_old_and_new(
+            'requested_at', (utc(2025, 1, 10, 12), pl.Datetime('us', 'UTC')), (None, pl.Datetime)
+        )
+
+        rows = self._rows(self._query([old, new]))
+
+        self.assertEqual(rows[self.old_id].requested_at, utc(2025, 1, 10, 12))
+        self.assertIsNone(rows[self.new_id].requested_at)
+
+    def test_value_the_field_no_longer_converts_is_kept_as_it_is_in_the_file(self, _):
+        columns = {'headers': ['timeout error'], 'success': ['maybe'], 'customer_id': ['abc'], 'gone': ['x']}
+        old = self._write('20250101T000000_old', self.old_id, columns, dict.fromkeys(columns, pl.String))
+        new = self._write('20260101T000000_new', self.new_id, {'status_code': [404]}, {'status_code': pl.Int64})
+
+        folder = ArchiveFolder(ApiRequest)
+
+        row = self._rows(self._query([new, old], schema_of=old))[self.old_id]
+        without_schema = self._rows(ArchiveQuery(ApiRequest, folder, folder.read([new, old])))
+
+        self.assertEqual((row.headers, row.success, row.customer_id), ('timeout error', 'maybe', None))
+        self.assertEqual(
+            getattr(row, RAW_VALUES), {'headers': 'timeout error', 'success': 'maybe', 'customer_id': 'abc'}
+        )
+        self.assertEqual(getattr(without_schema[self.old_id], EXTRA_COLUMNS), {'gone': 'x'})
+        self.assertEqual(getattr(without_schema[self.new_id], RAW_VALUES), {})
+
+    def test_empty_value_of_a_field_that_does_not_accept_it(self, _):
+        old = self._write('20250101T000000_old', self.old_id, {'status_code': [200]}, {'status_code': pl.Int64})
+        new = self._write('20260101T000000_new', self.new_id, {'success': [True]}, {'success': pl.Boolean})
+
+        row = self._rows(self._query([old, new]))[self.old_id]
+
+        self.assertIsNone(row.success)
+        self.assertEqual(getattr(row, RAW_VALUES), {})
 
 
 class QueryWithoutPrimaryKeyTest(ArchiveStorageMixin, TestCase):
