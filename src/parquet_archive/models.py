@@ -54,6 +54,23 @@ class ArchivePolicy(models.Model):
         _('configuration'),
         help_text=_('Dict consumed by the archive task: rows_per_file, filter, ordering and schema.')
     )
+    run_started_at = models.DateTimeField(
+        _('run started at'),
+        null=True,
+        blank=True,
+        editable=False,
+        help_text=_('Start of the last run of the archive task for this table.')
+    )
+    run_finished_at = models.DateTimeField(
+        _('run finished at'),
+        null=True,
+        blank=True,
+        editable=False,
+        help_text=_(
+            'End of the last run that finished without error. Older than the start when the last run failed or '
+            'is still going.'
+        )
+    )
     indexed_at = models.DateTimeField(
         _('files indexed at'),
         null=True,

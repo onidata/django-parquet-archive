@@ -9,6 +9,7 @@ import polars as pl
 from celery.exceptions import SoftTimeLimitExceeded
 
 from dateutil.relativedelta import relativedelta
+from freezegun import freeze_time
 
 from django.contrib.contenttypes.models import ContentType
 from django.core.files.base import ContentFile
@@ -224,6 +225,61 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         self.assertNotIn('id', data_frame.columns)
         self.assertEqual(data_frame.height, 3)
         self.assertEqual(list(ApiRequest.objects.values_list('id', flat=True)), [self.recent.id])
+
+    def test_registers_when_the_run_started_and_finished(self):
+        write_parquet = archive._write_parquet
+
+        with freeze_time('2026-12-01 10:00:00') as frozen:
+            def slow_write(*args):
+                frozen.tick(30)
+                return write_parquet(*args)
+
+            with patch('parquet_archive.archive._write_parquet', side_effect=slow_write):
+                archive_tables()
+
+        policy = ArchivePolicy.objects.get()
+        self.assertEqual(policy.run_started_at, datetime(2026, 12, 1, 10, tzinfo=dt_timezone.utc))
+        self.assertEqual(policy.run_finished_at, datetime(2026, 12, 1, 10, 1, tzinfo=dt_timezone.utc))
+
+    def test_failed_run_keeps_the_last_finish(self):
+        last_finish = timezone.now() - timedelta(days=1)
+        ArchivePolicy.objects.update(run_finished_at=last_finish)
+
+        with patch('parquet_archive.archive._write_parquet', side_effect=ConnectionError('S3 unavailable')), \
+                self.assertLogs('parquet_archive.archive', level='ERROR'), self.assertRaises(ArchiveError):
+            archive_tables()
+
+        policy = ArchivePolicy.objects.get()
+        self.assertGreater(policy.run_started_at, last_finish)
+        self.assertEqual(policy.run_finished_at, last_finish)
+
+    def test_policy_that_does_not_match_its_model_counts_as_a_run_that_did_not_finish(self):
+        ArchivePolicy.objects.update(config={**API_REQUEST_CONFIG, 'ordering': ['gone_at']})
+
+        with self.assertLogs('parquet_archive.archive', level='ERROR'), self.assertRaises(ArchiveError):
+            archive_tables()
+
+        policy = ArchivePolicy.objects.get()
+        self.assertIsNotNone(policy.run_started_at)
+        self.assertIsNone(policy.run_finished_at)
+
+    def test_logs_the_start_and_the_end_and_the_progress_every_few_minutes(self):
+        write_parquet = archive._write_parquet
+
+        with freeze_time('2026-12-01 10:00:00') as frozen:
+            def slow_write(*args):
+                frozen.tick(timedelta(minutes=3))
+                return write_parquet(*args)
+
+            with patch('parquet_archive.archive._write_parquet', side_effect=slow_write), \
+                    self.assertLogs('parquet_archive.archive', level='INFO') as logs:
+                archive_tables()
+
+        self.assertEqual([record.getMessage() for record in logs.records], [
+            'Archive policy example.apirequest started.',
+            'Archive policy example.apirequest: 3 rows in 2 files so far, in 0:06:00.',
+            'Archive policy example.apirequest finished: 3 rows in 2 files, in 0:06:00.',
+        ])
 
     def test_ignores_inactive_policy(self):
         ArchivePolicy.objects.update(active=False)

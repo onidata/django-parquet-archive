@@ -62,6 +62,12 @@ CELERY_BEAT_SCHEDULE = {
 
 Then run `python manage.py migrate parquet_archive`.
 
+The run logs (logger `parquet_archive.archive`, level INFO) when each table
+starts and finishes and, at most every 5 minutes, the rows and files so far.
+The admin shows when the last run of each table started and when the last run
+that finished without error ended: a start newer than the end means that the
+last run failed or is still going.
+
 ## Archived tables
 
 Each table is an `ArchivePolicy`, created in the admin under

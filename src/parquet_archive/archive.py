@@ -2,7 +2,7 @@ import json
 import logging
 import tempfile
 import traceback
-from datetime import datetime, timezone as dt_timezone
+from datetime import datetime, timedelta, timezone as dt_timezone
 from functools import partial
 from uuid import UUID
 
@@ -23,6 +23,8 @@ from parquet_archive.schema import index_value, model_folder, new_parquet_path
 logger = logging.getLogger(__name__)
 
 INDEX_BATCH_SIZE = 100
+
+PROGRESS_LOG_INTERVAL = timedelta(minutes=5)
 
 
 class ArchiveError(Exception):
@@ -104,6 +106,7 @@ def _write_and_delete(storage, folder, info, columns, pks):
     # does not duplicate the archive on the next run, and nothing that started to match the filter during
     # the run is deleted without being in a file
     info['model'].objects.filter(pk__in=pks).delete()
+    return len(pks)
 
 
 def archive_tables(model_names=None):
@@ -124,6 +127,10 @@ def archive_tables(model_names=None):
 
 
 def _archive_policy(storage, policy):
+    progress = _Progress(policy)
+    ArchivePolicy.objects.filter(pk=policy.pk).update(run_started_at=progress.started_at)
+    logger.info('Archive policy %s started.', policy)
+
     problems = policy.model_problems()
     if problems:
         raise ArchiveError(
@@ -149,12 +156,41 @@ def _archive_policy(storage, policy):
         pks.append(row[pk])
 
         if len(pks) == info['rows_per_file']:
-            _write_and_delete(storage, folder, info, columns, pks)
+            progress.add(_write_and_delete(storage, folder, info, columns, pks))
             columns, pks = {column: [] for column in column_names}, []
 
     if pks:
         # NOTE: The loop ended without writing the last rows
-        _write_and_delete(storage, folder, info, columns, pks)
+        progress.add(_write_and_delete(storage, folder, info, columns, pks))
+
+    finished_at = timezone.now()
+    ArchivePolicy.objects.filter(pk=policy.pk).update(run_finished_at=finished_at)
+    logger.info(
+        'Archive policy %s finished: %s rows in %s files, in %s.',
+        policy, progress.rows, progress.files, finished_at - progress.started_at,
+    )
+
+
+class _Progress:
+    """What a policy archived in the run, logged at most once per PROGRESS_LOG_INTERVAL."""
+
+    def __init__(self, policy):
+        self.policy = policy
+        self.started_at = self.logged_at = timezone.now()
+        self.files = self.rows = 0
+
+    def add(self, rows):
+        if not rows:
+            return
+        self.files += 1
+        self.rows += rows
+        now = timezone.now()
+        if now - self.logged_at >= PROGRESS_LOG_INTERVAL:
+            self.logged_at = now
+            logger.info(
+                'Archive policy %s: %s rows in %s files so far, in %s.',
+                self.policy, self.rows, self.files, now - self.started_at,
+            )
 
 
 def index_files(model_names=None):

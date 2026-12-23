@@ -551,16 +551,22 @@ class ArchiveAdminMixin:
 
 class ArchivePolicyAdmin(admin.ModelAdmin):
     form = ArchivePolicyForm
-    list_display = ('__str__', 'active', 'get_keep_for', 'get_date_fields', 'updated_at', 'indexed_at')
+    list_display = (
+        '__str__', 'active', 'get_keep_for', 'get_date_fields', 'updated_at', 'run_started_at', 'run_finished_at',
+        'indexed_at',
+    )
     list_filter = ('active',)
     ordering = ('content_type__app_label', 'content_type__model')
-    readonly_fields = ('get_config', 'indexed_at')
+    readonly_fields = ('get_config', 'run_started_at', 'run_finished_at', 'indexed_at')
     actions = ('archive_tables', 'index_files')
     fieldsets = (
         (None, {'fields': ('content_type', 'active')}),
         (gettext_lazy('Row selection'), {'fields': ('date_fields', 'keep_for', 'unit')}),
         (gettext_lazy('Parquet files'), {'fields': ('rows_per_file', 'ordering', 'columns')}),
-        (gettext_lazy('Saved configuration'), {'fields': ('get_config', 'indexed_at')}),
+        (
+            gettext_lazy('Saved configuration'),
+            {'fields': ('get_config', 'run_started_at', 'run_finished_at', 'indexed_at')},
+        ),
     )
 
     class Media:
@@ -579,7 +585,8 @@ class ArchivePolicyAdmin(admin.ModelAdmin):
     def get_fieldsets(self, request, obj=None):
         # NOTE: Without the model (removed from the project) the configuration is kept and only active can change
         if obj and (not self.has_change_permission(request, obj) or obj.content_type.model_class() is None):
-            return ((None, {'fields': ('content_type', 'active', 'get_config', 'indexed_at')}),)
+            fields = ('content_type', 'active', 'get_config', 'run_started_at', 'run_finished_at', 'indexed_at')
+            return ((None, {'fields': fields}),)
         return super().get_fieldsets(request, obj)
 
     def get_readonly_fields(self, request, obj=None):

@@ -268,6 +268,22 @@ msgstr "configuração de backup frio"
 msgid "archive policies"
 msgstr "configurações de backup frio"
 
+msgid "run started at"
+msgstr "iniciado em"
+
+msgid "Start of the last run of the archive task for this table."
+msgstr "Início da última execução da task de backup frio desta tabela."
+
+msgid "run finished at"
+msgstr "terminado em"
+
+msgid ""
+"End of the last run that finished without error. Older than the start when "
+"the last run failed or is still going."
+msgstr ""
+"Fim da última execução que terminou sem erro. Fica anterior ao início quando "
+"a última execução falhou ou ainda está em andamento."
+
 msgid "files indexed at"
 msgstr "arquivos indexados em"
 
