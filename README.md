@@ -125,9 +125,15 @@ the admin shows for each field in the form: a policy whose types differ from
 those of its fields is not archived (see *Changes in the model*).
 
 Each file has up to `rows_per_file` rows, which are deleted from the database
-by their primary keys right after the file is written. If a run fails halfway,
-the next one picks up what is left without duplicating the archive, and
-nothing that started to match the filter during the run is deleted without
+by their primary keys right after the file is written. A file is closed earlier
+when the long texts of its rows (`TextField` and `JSONField` columns) pass 64
+MiB (`FILE_TEXT_LIMIT`), but never with a single row, since writing a frame of
+one row takes much more memory in polars. Those columns are read when the
+file is written, so a row that was deleted or left the filter while the run
+was going is skipped and not archived, and one that was changed is written
+with the new values of those columns. If a run fails halfway, the next one
+picks up what is left without duplicating the archive, and nothing that
+started to match the filter during the run is deleted without
 being in a file.
 
 Files are stored as `<lowercase model name>/<UTC timestamp>_<uuid>.parquet`,

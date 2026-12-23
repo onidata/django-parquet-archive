@@ -4,6 +4,7 @@ import posixpath
 from datetime import date, datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal
 from unittest.mock import patch
+from uuid import UUID
 
 import polars as pl
 from celery.exceptions import SoftTimeLimitExceeded
@@ -152,8 +153,8 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         tracebacks = [raised.exception.__cause__.__traceback__]
         while tracebacks[-1].tb_next:
             tracebacks.append(tracebacks[-1].tb_next)
-        policy_frame = next(tb.tb_frame for tb in tracebacks if tb.tb_frame.f_code.co_name == '_archive_policy')
-        self.assertNotIn('columns', policy_frame.f_locals)
+        file_frame = next(tb.tb_frame for tb in tracebacks if tb.tb_frame.f_code.co_name == '_write_and_delete')
+        self.assertNotIn('data_frame', file_frame.f_locals)
 
         # NOTE: The rows of the first file were already deleted, those of the second are still in the database
         self.assertEqual(ApiRequest.objects.count(), 2)
@@ -225,6 +226,160 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         self.assertNotIn('id', data_frame.columns)
         self.assertEqual(data_frame.height, 3)
         self.assertEqual(list(ApiRequest.objects.values_list('id', flat=True)), [self.recent.id])
+
+    def test_closes_the_file_at_the_text_limit_only_with_more_than_one_row(self):
+        ArchivePolicy.objects.update(config={**API_REQUEST_CONFIG, 'rows_per_file': 3000})
+        ApiRequest.objects.filter(id=self.old_requests[0].id).update(body='x' * 100)
+
+        with patch.object(archive, 'FILE_TEXT_LIMIT', 100):
+            archive_tables()
+
+        _, data_frame = self._read_parquets()
+        self.assertEqual(list(ArchiveFile.objects.order_by('-max_date').values_list('rows', flat=True)), [2, 1])
+        self.assertEqual(sorted(data_frame['id'].to_list()), sorted(str(request.id) for request in self.old_requests))
+        self.assertEqual(data_frame['body'].str.len_chars().max(), 100)
+
+    def test_counts_the_json_text_in_the_limit(self):
+        ArchivePolicy.objects.update(config={
+            **API_REQUEST_CONFIG, 'rows_per_file': 3000, 'schema': {**API_REQUEST_CONFIG['schema'], 'headers': 'Json'},
+        })
+        ApiRequest.objects.filter(id=self.old_requests[1].id).update(headers={'token': 'x' * 100})
+
+        with patch.object(archive, 'FILE_TEXT_LIMIT', 100):
+            archive_tables()
+
+        self.assertEqual(list(ArchiveFile.objects.order_by('-max_date').values_list('rows', flat=True)), [2, 1])
+
+    def test_writes_the_rows_in_the_order_of_the_policy(self):
+        ArchivePolicy.objects.update(config={**API_REQUEST_CONFIG, 'rows_per_file': 3000})
+        ApiRequest.objects.all().delete()
+        now = timezone.now()
+        # NOTE: The newest has the largest id, so the order of the policy is the reverse of the order of the pks
+        requests = [
+            ApiRequest.objects.create(
+                id=UUID(int=number), requested_at=now - relativedelta(months=7 - number), body=f'body {number}'
+            )
+            for number in (1, 2, 3)
+        ]
+
+        with patch.object(archive, 'READ_BATCH_SIZE', 2):
+            archive_tables()
+
+        _, data_frame = self._read_parquets()
+        self.assertEqual(data_frame['id'].to_list(), [str(request.id) for request in reversed(requests)])
+        self.assertEqual(data_frame['body'].to_list(), ['body 3', 'body 2', 'body 1'])
+
+    def test_writes_null_in_a_long_column_without_a_value(self):
+        schema = {**API_REQUEST_CONFIG['schema'], 'headers__missing': 'Json'}
+        ArchivePolicy.objects.update(config={**API_REQUEST_CONFIG, 'rows_per_file': 3000, 'schema': schema})
+
+        archive_tables()
+
+        _, data_frame = self._read_parquets()
+        self.assertEqual(data_frame['headers__missing'].to_list(), [None, None, None])
+
+    def test_the_cursor_does_not_bring_the_long_columns(self):
+        with CaptureQueriesContext(connection) as queries:
+            archive_tables()
+
+        cursor_sql = next(query['sql'] for query in queries.captured_queries if 'archive_text_bytes' in query['sql'])
+        # NOTE: The only mention of the column is the one inside the expression of its size
+        self.assertEqual(cursor_sql.split(' FROM ')[0].count('"body"'), 1)
+
+    def test_keeps_the_foreign_key_to_a_row_archived_in_an_earlier_file(self):
+        parent, _, child = self.old_requests
+        ApiRequest.objects.filter(id=child.id).update(retry_of=parent)
+
+        archive_tables()
+
+        _, data_frame = self._read_parquets()
+        row = data_frame.filter(pl.col('id') == str(child.id)).row(0, named=True)
+        self.assertEqual(row['retry_of_id'], str(parent.id))
+
+    def test_closes_the_file_after_the_text_limit_and_starts_the_count_again(self):
+        ArchivePolicy.objects.update(config={**API_REQUEST_CONFIG, 'rows_per_file': 3000})
+        now = timezone.now()
+        ApiRequest.objects.bulk_create([
+            ApiRequest(requested_at=now - relativedelta(months=7 + number)) for number in range(2)
+        ])
+        ApiRequest.objects.filter(id=self.old_requests[0].id).update(body='x' * 100)
+
+        with patch.object(archive, 'FILE_TEXT_LIMIT', 100):
+            archive_tables()
+
+        self.assertEqual(list(ArchiveFile.objects.order_by('-max_date').values_list('rows', flat=True)), [2, 3])
+
+    def test_counts_the_text_limit_in_bytes(self):
+        ArchivePolicy.objects.update(config={**API_REQUEST_CONFIG, 'rows_per_file': 3000})
+        ApiRequest.objects.filter(id=self.old_requests[0].id).update(body='é' * 60)
+
+        with patch.object(archive, 'FILE_TEXT_LIMIT', 100):
+            archive_tables()
+
+        self.assertEqual(list(ArchiveFile.objects.order_by('-max_date').values_list('rows', flat=True)), [2, 1])
+
+    def test_writes_the_statistics_only_in_the_files_under_the_text_limit(self):
+        ArchivePolicy.objects.update(config={**API_REQUEST_CONFIG, 'rows_per_file': 3000})
+        ApiRequest.objects.filter(id=self.old_requests[0].id).update(body='x' * 100)
+        write_parquet = archive._write_parquet
+        statistics = []
+
+        def record_statistics(*args):
+            statistics.append(args[3])
+            return write_parquet(*args)
+
+        with patch.object(archive, 'FILE_TEXT_LIMIT', 100), \
+                patch('parquet_archive.archive._write_parquet', side_effect=record_statistics):
+            archive_tables()
+
+        self.assertEqual(statistics, [False, True])
+
+    def test_long_columns_are_the_text_and_json_fields_even_through_a_relation(self):
+        schema = {**API_REQUEST_CONFIG['schema'], 'headers': 'Json', 'customer__name': 'String'}
+        ArchivePolicy.objects.update(config={**API_REQUEST_CONFIG, 'schema': schema})
+
+        info = ArchivePolicy.objects.get().get_archive_info()
+
+        self.assertEqual(archive._long_columns(info), ['body', 'headers'])
+
+    def test_archives_the_table_without_long_columns(self):
+        schema = {column: type_name for column, type_name in API_REQUEST_CONFIG['schema'].items() if column != 'body'}
+        ArchivePolicy.objects.update(config={**API_REQUEST_CONFIG, 'rows_per_file': 3000, 'schema': schema})
+
+        self.assertEqual(archive._long_columns(ArchivePolicy.objects.get().get_archive_info()), [])
+        archive_tables()
+
+        _, data_frame = self._read_parquets()
+        self.assertEqual(data_frame['id'].to_list(), [str(request.id) for request in self.old_requests])
+        self.assertEqual(ApiRequest.objects.count(), 1)
+
+    def test_skips_the_rows_that_left_the_table_or_the_filter_after_the_cursor_read_them(self):
+        ArchivePolicy.objects.update(config={**API_REQUEST_CONFIG, 'rows_per_file': 3000})
+        read_long_columns = archive._read_long_columns
+        gone, now_recent, kept = self.old_requests
+
+        def change_rows_first(*args):
+            ApiRequest.objects.filter(id=gone.id).delete()
+            ApiRequest.objects.filter(id=now_recent.id).update(requested_at=timezone.now())
+            return read_long_columns(*args)
+
+        with patch('parquet_archive.archive._read_long_columns', side_effect=change_rows_first):
+            archive_tables()
+
+        _, data_frame = self._read_parquets()
+        self.assertEqual(data_frame['id'].to_list(), [str(kept.id)])
+        self.assertEqual(list(ArchiveFile.objects.values_list('rows', flat=True)), [1])
+        self.assertEqual(
+            sorted(ApiRequest.objects.values_list('id', flat=True)), sorted([now_recent.id, self.recent.id])
+        )
+
+    def test_does_not_write_a_file_when_every_row_left_the_table(self):
+        with patch('parquet_archive.archive._read_long_columns', return_value=({}, [])):
+            archive_tables()
+
+        self.assertEqual(ArchiveFolder(ApiRequest).paths(), [])
+        self.assertFalse(ArchiveFile.objects.exists())
+        self.assertEqual(ApiRequest.objects.count(), 4)
 
     def test_registers_when_the_run_started_and_finished(self):
         write_parquet = archive._write_parquet
