@@ -2,7 +2,7 @@ import json
 import logging
 import tempfile
 import traceback
-from datetime import datetime, timezone as dt_timezone
+from datetime import datetime, timedelta, timezone as dt_timezone
 from functools import partial
 from uuid import UUID
 
@@ -12,17 +12,29 @@ from celery.exceptions import SoftTimeLimitExceeded
 from django.conf import settings
 from django.core.files import File
 from django.core.serializers.json import DjangoJSONEncoder
-from django.db import transaction
+from django.db import models, transaction
+from django.db.models import Func, IntegerField, TextField, Value
+from django.db.models.functions import Cast, Coalesce
 from django.utils import timezone
 
 from parquet_archive.conf import get_storage
 from parquet_archive.models import ArchiveFile, ArchivePolicy
 from parquet_archive.query import FILE_COLUMN, READ_ERRORS, ArchiveFolder
-from parquet_archive.schema import index_value, model_folder, new_parquet_path
+from parquet_archive.schema import field_of_path, index_value, model_folder, new_parquet_path
 
 logger = logging.getLogger(__name__)
 
 INDEX_BATCH_SIZE = 100
+
+READ_BATCH_SIZE = 512
+
+PROGRESS_LOG_INTERVAL = timedelta(minutes=5)
+
+# NOTE: Bytes of long text (TextField and JSONField) in the rows of a file: past it the file is closed before
+# rows_per_file, since writing the file takes a few times the size of its texts
+FILE_TEXT_LIMIT = 64 * 1024 * 1024
+
+TEXT_BYTES = 'archive_text_bytes'
 
 
 class ArchiveError(Exception):
@@ -69,12 +81,11 @@ def get_archive_infos(model_names=None):
     return [policy.get_archive_info() for policy in _policies(model_names).filter(active=True)]
 
 
-def _write_parquet(storage, folder, info, columns):
-    data_frame = pl.DataFrame(columns, schema=info['schema'])
+def _write_parquet(storage, folder, data_frame, statistics):
     # NOTE: The file from storage.open('wb') does not follow the write interface polars expects
     # in every storage, while save() is implemented by all of them (on S3 the upload is streamed)
     with tempfile.TemporaryFile() as temporary_file:
-        data_frame.write_parquet(temporary_file)
+        data_frame.write_parquet(temporary_file, statistics=statistics)
         temporary_file.seek(0)
         return storage.save(new_parquet_path(folder), File(temporary_file))
 
@@ -87,9 +98,79 @@ def _to_parquet_value(value, is_json):
     return value
 
 
-def _write_and_delete(storage, folder, info, columns, pks):
-    name = _write_parquet(storage, folder, info, columns)
+class ByteLength(Func):
+    """Size in bytes of a text, which the database reads without decompressing it (LENGTH would)."""
+
+    function = 'OCTET_LENGTH'
+    output_field = IntegerField()
+
+    def as_sqlite(self, compiler, connection, **extra_context):
+        # NOTE: OCTET_LENGTH only exists in SQLite 3.43 and later
+        return super().as_sql(compiler, connection, template='LENGTH(CAST(%(expressions)s AS BLOB))', **extra_context)
+
+
+def _long_columns(info):
+    """Saved columns of types without a size limit (text and JSON), the ones that make a row large."""
+    model = info['model']
+    return [
+        column for column in info['schema']
+        if isinstance(field_of_path(model, column), (models.TextField, models.JSONField))
+    ]
+
+
+def _text_bytes(info, long_columns):
+    """Database expression with the bytes in the long columns of a row (JSON as text)."""
+    model = info['model']
+    sizes = []
+    for column in long_columns:
+        text = Cast(column, TextField()) if isinstance(field_of_path(model, column), models.JSONField) else column
+        sizes.append(Coalesce(ByteLength(text), Value(0)))
+    return sum(sizes, Value(0))
+
+
+def _read_long_columns(info, columns, pks):
+    """
+    Adds the long columns to the columns the cursor brought, reading them by
+    the pks of the file so that long texts next to each other in the table do
+    not all come at once in a chunk of the cursor. The rows that are no longer
+    in the table or in the filter are left out. Returns the columns in the
+    order of the schema and the pks of the rows that are left.
+    """
+    long_columns = _long_columns(info)
+    if not long_columns:
+        return columns, pks
+
+    model = info['model']
+    pk = model._meta.pk.attname
+    json_columns = set(info['json_columns'])
+    rows = {}
+    for start in range(0, len(pks), READ_BATCH_SIZE):
+        batch = model.objects.filter(info['filter'], pk__in=pks[start:start + READ_BATCH_SIZE])
+        rows.update((row[pk], row) for row in batch.values(*dict.fromkeys([pk, *long_columns])))
+
+    kept = [index for index, row_pk in enumerate(pks) if row_pk in rows]
+    if len(kept) < len(pks):
+        columns = {column: [values[index] for index in kept] for column, values in columns.items()}
+        pks = [pks[index] for index in kept]
+    long_values = {
+        column: [_to_parquet_value(rows[row_pk][column], column in json_columns) for row_pk in pks]
+        for column in long_columns
+    }
+    return {column: long_values[column] if column in long_values else columns[column] for column in info['schema']}, pks
+
+
+def _write_and_delete(storage, folder, info, columns, pks, text_bytes):
+    columns, pks = _read_long_columns(info, columns, pks)
+    if not pks:
+        # NOTE: Every row of the file left the table (or the filter) after the cursor read it
+        return 0
     dates = [value for value in columns[info['index_field']] if value is not None] if info['index_field'] else []
+    data_frame = pl.DataFrame(columns, schema=info['schema'])
+    # NOTE: Writing takes a few times the size of the frame, so the values that are now in it are dropped first
+    del columns
+    # NOTE: Statistics add about a quarter to the memory of writing a file of long texts, and with one row group per
+    # file (the files are picked by ArchiveFile) there is nothing for them to skip
+    name = _write_parquet(storage, folder, data_frame, text_bytes < FILE_TEXT_LIMIT)
     ArchiveFile.objects.update_or_create(
         content_type=info['content_type'],
         path=name.removeprefix(f'{folder}/'),
@@ -104,14 +185,16 @@ def _write_and_delete(storage, folder, info, columns, pks):
     # does not duplicate the archive on the next run, and nothing that started to match the filter during
     # the run is deleted without being in a file
     info['model'].objects.filter(pk__in=pks).delete()
+    return len(pks)
 
 
 def archive_tables(model_names=None):
     """
     Writes the rows selected by each active policy to parquet files and
     deletes the rows of each file from the table right after writing it.
-    Each file has up to rows_per_file rows, goes into the model folder in the
-    storage and is registered in ArchiveFile. A policy that no longer
+    Each file has up to rows_per_file rows (fewer when their long texts pass
+    FILE_TEXT_LIMIT bytes), goes into the model folder in the storage
+    and is registered in ArchiveFile. A policy that no longer
     matches its model (ArchivePolicy.model_problems), or that fails, is
     logged and skipped, and ArchiveError lists them at the end.
     """
@@ -124,6 +207,10 @@ def archive_tables(model_names=None):
 
 
 def _archive_policy(storage, policy):
+    progress = _Progress(policy)
+    ArchivePolicy.objects.filter(pk=policy.pk).update(run_started_at=progress.started_at)
+    logger.info('Archive policy %s started.', policy)
+
     problems = policy.model_problems()
     if problems:
         raise ArchiveError(
@@ -135,26 +222,63 @@ def _archive_policy(storage, policy):
     folder = model_folder(model)
     column_names = list(info['schema'])
     json_columns = set(info['json_columns'])
+    long_columns = _long_columns(info)
     pk = model._meta.pk.attname
-    query_fields = column_names if pk in column_names else [*column_names, pk]
+    # NOTE: The long columns are read when each file is written, the rest comes from the cursor (what the rows were
+    # when it started, like the pks), so what deleting the previous files changes in the rows (e.g. a foreign key to
+    # the table itself set to null) is not written
+    short_columns = [column for column in column_names if column not in long_columns]
+    query_fields = short_columns if pk in short_columns else [*short_columns, pk]
 
     rows = model.objects.filter(
         info['filter']
     ).order_by(*info['ordering'])
 
-    columns, pks = {column: [] for column in column_names}, []
-    for row in rows.values(*query_fields).iterator(chunk_size=512):
-        for column in column_names:
+    columns, pks, text_bytes = {column: [] for column in short_columns}, [], 0
+    for row in rows.values(*query_fields, **{TEXT_BYTES: _text_bytes(info, long_columns)}).iterator(chunk_size=512):
+        for column in short_columns:
             columns[column].append(_to_parquet_value(row[column], column in json_columns))
         pks.append(row[pk])
+        text_bytes += row[TEXT_BYTES]
 
-        if len(pks) == info['rows_per_file']:
-            _write_and_delete(storage, folder, info, columns, pks)
-            columns, pks = {column: [] for column in column_names}, []
+        # NOTE: The text limit does not close a file of a single row: for a frame of one row polars takes about 20
+        # times the size of a long text to write it, against about 5 times with more rows
+        if len(pks) == info['rows_per_file'] or (text_bytes >= FILE_TEXT_LIMIT and len(pks) > 1):
+            progress.add(_write_and_delete(storage, folder, info, columns, pks, text_bytes))
+            columns, pks, text_bytes = {column: [] for column in short_columns}, [], 0
 
     if pks:
         # NOTE: The loop ended without writing the last rows
-        _write_and_delete(storage, folder, info, columns, pks)
+        progress.add(_write_and_delete(storage, folder, info, columns, pks, text_bytes))
+
+    finished_at = timezone.now()
+    ArchivePolicy.objects.filter(pk=policy.pk).update(run_finished_at=finished_at)
+    logger.info(
+        'Archive policy %s finished: %s rows in %s files, in %s.',
+        policy, progress.rows, progress.files, finished_at - progress.started_at,
+    )
+
+
+class _Progress:
+    """What a policy archived in the run, logged at most once per PROGRESS_LOG_INTERVAL."""
+
+    def __init__(self, policy):
+        self.policy = policy
+        self.started_at = self.logged_at = timezone.now()
+        self.files = self.rows = 0
+
+    def add(self, rows):
+        if not rows:
+            return
+        self.files += 1
+        self.rows += rows
+        now = timezone.now()
+        if now - self.logged_at >= PROGRESS_LOG_INTERVAL:
+            self.logged_at = now
+            logger.info(
+                'Archive policy %s: %s rows in %s files so far, in %s.',
+                self.policy, self.rows, self.files, now - self.started_at,
+            )
 
 
 def index_files(model_names=None):
