@@ -24,7 +24,7 @@ from parquet_archive.archive import archive_tables, index_files
 from parquet_archive.conf import get_storage
 from parquet_archive.models import ArchiveFile, ArchivePolicy
 from parquet_archive.query import ArchiveFolder, ArchiveQuery, IndexedQuery
-from tests.base import API_REQUEST_CONFIG, ArchivedRequestsMixin, ArchiveStorageMixin, create_policy
+from tests.base import API_REQUEST_CONFIG, SAVED_COLUMNS, ArchivedRequestsMixin, ArchiveStorageMixin, create_policy
 from tests.example.admin import ApiRequestAdmin
 from tests.example.models import ApiRequest, Order, Payment
 
@@ -106,6 +106,42 @@ class ArchivePolicyAdminTest(SuperuserMixin, TestCase):
         self.assertEqual(policy.content_type, self.content_type)
         self.assertEqual(policy.config['filter']['keep_for'], 2)
         self.assertEqual(policy.config['schema'], API_REQUEST_CONFIG['schema'])
+
+    def _activate(self, policy, *columns):
+        url = reverse('admin:parquet_archive_archivepolicy_change', args=(policy.pk,))
+        response = self.client.post(url, {
+            'active': 'on',
+            'date_fields': ['requested_at'],
+            'keep_for': 3,
+            'unit': 'months',
+            'rows_per_file': 2,
+            'ordering': '-requested_at',
+            'columns': [*(field for field in API_REQUEST_CONFIG['schema'] if field != 'id'), *columns],
+        }, follow=True)
+        return [(message.level_tag, str(message)) for message in response.context['messages']]
+
+    @override_settings(PARQUET_ARCHIVE_COLUMNS=SAVED_COLUMNS)
+    def test_activating_a_policy_that_cannot_run_warns(self):
+        policy = create_policy(active=False)
+
+        messages = self._activate(policy)
+
+        policy.refresh_from_db()
+        self.assertTrue(policy.active)
+        self.assertIn((
+            'warning',
+            'The policy is active, but the archive does not run it: headers is not in the saved columns, archive or '
+            'exclude it in PARQUET_ARCHIVE_COLUMNS["example.apirequest"]; duration is not in the saved columns, '
+            'archive or exclude it in PARQUET_ARCHIVE_COLUMNS["example.apirequest"].',
+        ), messages)
+
+    @override_settings(PARQUET_ARCHIVE_COLUMNS=SAVED_COLUMNS)
+    def test_activating_a_policy_that_can_run_does_not_warn(self):
+        policy = create_policy(active=False)
+
+        messages = self._activate(policy, 'headers', 'duration')
+
+        self.assertNotIn('warning', [level for level, _ in messages])
 
     def test_policy_of_a_model_removed_from_the_project_can_be_deactivated(self):
         gone = ContentType.objects.create(app_label='example', model='gone')

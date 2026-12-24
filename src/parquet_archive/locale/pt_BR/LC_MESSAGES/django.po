@@ -104,6 +104,10 @@ msgstr "Arquivos parquet"
 msgid "Saved configuration"
 msgstr "Configuração salva"
 
+#, python-format
+msgid "The policy is active, but the archive does not run it: %(problems)s."
+msgstr "A configuração está ativa, mas o backup frio não a executa: %(problems)s."
+
 msgid "Keep for"
 msgstr "Manter por"
 

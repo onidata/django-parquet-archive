@@ -26,3 +26,20 @@ def get_max_files():
     recent files, with a link to continue before them.
     """
     return getattr(settings, 'PARQUET_ARCHIVE_MAX_FILES', 200)
+
+
+ALL_FIELDS = '__all__'
+
+
+def get_column_spec(content_type):
+    """
+    Columns of the model declared in the code (PARQUET_ARCHIVE_COLUMNS), which
+    replace the saved schema of its policy: {'fields': '__all__' or a list,
+    'exclude': [...], 'ignore_db_columns': [...]}, by 'app_label.model' (as
+    in ContentType) or '*' for every policy. Without 'fields', the saved
+    columns are archived less the excluded ones. 'filter' (date field paths)
+    and 'ordering', when present, replace the saved ones too. None when the
+    model has none.
+    """
+    specs = getattr(settings, 'PARQUET_ARCHIVE_COLUMNS', {})
+    return specs.get(f'{content_type.app_label}.{content_type.model}', specs.get('*'))

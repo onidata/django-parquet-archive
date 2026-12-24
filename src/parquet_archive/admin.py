@@ -603,6 +603,19 @@ class ArchivePolicyAdmin(admin.ModelAdmin):
         changes = [*fields, *form.config_changes()]
         return [{'changed': {'fields': changes}}] if changes else []
 
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        # NOTE: A warning and not an error of the form: most of the problems (e.g. a field outside the saved columns)
+        # are fixed in PARQUET_ARCHIVE_COLUMNS, and otherwise only the log of the task would tell
+        problems = obj.model_problems() if obj.active and obj.content_type.model_class() else []
+        if problems:
+            self.message_user(
+                request,
+                _('The policy is active, but the archive does not run it: %(problems)s.')
+                % {'problems': '; '.join(problems)},
+                messages.WARNING,
+            )
+
     @admin.display(description=gettext_lazy('Keep for'))
     def get_keep_for(self, obj):
         row_filter = obj.config['filter']

@@ -1,4 +1,3 @@
-import json
 import logging
 import math
 import tempfile
@@ -14,14 +13,14 @@ from polars.exceptions import PolarsError
 
 from django.conf import settings
 from django.core.files import File
-from django.core.serializers.json import DjangoJSONEncoder
 from django.db import models, transaction
 from django.db.models import Func, IntegerField, TextField, Value
 from django.db.models.functions import Cast, Coalesce
 from django.utils import timezone
 
-from parquet_archive.conf import get_storage
-from parquet_archive.models import ArchiveFile, ArchivePolicy
+from parquet_archive.checks import WILDCARD_IGNORED_COLUMNS
+from parquet_archive.conf import get_column_spec, get_storage
+from parquet_archive.models import ArchiveFile, ArchivePolicy, table_columns
 from parquet_archive.query import FILE_COLUMN, READ_ERRORS, ArchiveFolder
 from parquet_archive.schema import compact_type, field_of_path, index_value, model_folder, new_parquet_path
 
@@ -38,6 +37,8 @@ PROGRESS_LOG_INTERVAL = timedelta(minutes=5)
 FILE_TEXT_LIMIT = 64 * 1024 * 1024
 
 TEXT_BYTES = 'archive_text_bytes'
+
+TEXT_PREFIX = 'parquet_archive_text_'
 
 UNCHANGED_TYPES = (pl.String, pl.Boolean, pl.Int64)
 
@@ -205,11 +206,9 @@ def _write_parquet(storage, folder, data_frame, statistics):
         return storage.save(new_parquet_path(folder), File(temporary_file))
 
 
-def _to_parquet_value(value, is_json):
+def _to_parquet_value(value):
     if isinstance(value, UUID):
         return str(value)
-    if is_json and value is not None:
-        return json.dumps(value, ensure_ascii=False, cls=DjangoJSONEncoder)
     return value
 
 
@@ -243,6 +242,22 @@ def _text_bytes(info, long_columns):
     return sum(sizes, Value(0))
 
 
+def _values(info, rows, column_names, **expressions):
+    """values() of the rows with the pk, the columns (JSON under TEXT_PREFIX) and the expressions."""
+    # NOTE: JSON is archived as the text of the database: decoding and encoding it again changes numbers (1.00,
+    # 0.1234567890123456789) and the text of a column that is not JSON yet (e.g. the code deployed before the migrate)
+    texts = {
+        f'{TEXT_PREFIX}{column}': Cast(column, TextField())
+        for column in column_names if column in info['json_columns']
+    }
+    fields = [column for column in column_names if column not in info['json_columns']]
+    return rows.values(*dict.fromkeys([info['model']._meta.pk.attname, *fields]), **texts, **expressions)
+
+
+def _file_value(info, row, column):
+    return _to_parquet_value(row[f'{TEXT_PREFIX}{column}' if column in info['json_columns'] else column])
+
+
 def _read_long_columns(info, columns, pks):
     """
     Adds the long columns to the columns the cursor brought, reading them by
@@ -257,18 +272,17 @@ def _read_long_columns(info, columns, pks):
 
     model = info['model']
     pk = model._meta.pk.attname
-    json_columns = set(info['json_columns'])
     rows = {}
     for start in range(0, len(pks), READ_BATCH_SIZE):
         batch = model.objects.filter(info['filter'], pk__in=pks[start:start + READ_BATCH_SIZE])
-        rows.update((row[pk], row) for row in batch.values(*dict.fromkeys([pk, *long_columns])))
+        rows.update((row[pk], row) for row in _values(info, batch, long_columns))
 
     kept = [index for index, row_pk in enumerate(pks) if row_pk in rows]
     if len(kept) < len(pks):
         columns = {column: [values[index] for index in kept] for column, values in columns.items()}
         pks = [pks[index] for index in kept]
     long_values = {
-        column: [_to_parquet_value(rows[row_pk][column], column in json_columns) for row_pk in pks]
+        column: [_file_value(info, rows[row_pk], column) for row_pk in pks]
         for column in long_columns
     }
     return {column: long_values[column] if column in long_values else columns[column] for column in info['schema']}, pks
@@ -321,7 +335,23 @@ def archive_tables(model_names=None):
     )
 
 
+def _orphan_columns(model, ignored):
+    """
+    Columns of the model's tables (its own and those of its parents) that no
+    field of the model maps to, e.g. the code is older than the migrations
+    applied or a field was removed only from the model. Their values would be
+    deleted with the rows without being archived.
+    """
+    known = {field.column for field in model._meta.concrete_fields}
+    return [column for column in table_columns(model) if column not in known and column not in ignored]
+
+
 def _archive_policy(storage, policy):
+    if policy.content_type.model_class() is None:
+        # NOTE: Not an error: the data of a removed model is gone with its table, and the run of every day would fail
+        logger.info('Archive policy %s was skipped: its model is no longer in the project.', policy)
+        return
+
     progress = _Progress(policy)
     ArchivePolicy.objects.filter(pk=policy.pk).update(run_started_at=progress.started_at)
     logger.info('Archive policy %s started.', policy)
@@ -329,14 +359,33 @@ def _archive_policy(storage, policy):
     problems = policy.model_problems()
     if problems:
         raise ArchiveError(
-            f'Archive policy {policy} no longer matches its model, save it again in the admin: {"; ".join(problems)}.'
+            f'Archive policy {policy} no longer matches its model, fix PARQUET_ARCHIVE_COLUMNS or save the policy '
+            f'again in the admin: {"; ".join(problems)}.'
+        )
+
+    spec = get_column_spec(policy.content_type) or {}
+    # NOTE: E004 stops it in the checks, which call_command('migrate') and --skip-checks skip. The spec is the
+    # object of '*' when the model has none of its own
+    if spec.get('ignore_db_columns') and spec is settings.PARQUET_ARCHIVE_COLUMNS.get('*'):
+        raise ArchiveError(f'Archive policy {policy} was not archived: {WILDCARD_IGNORED_COLUMNS}')
+    orphans = _orphan_columns(policy.content_type.model_class(), spec.get('ignore_db_columns', []))
+    if orphans:
+        raise ArchiveError(
+            f'Archive policy {policy} was not archived: its table has columns that are not in the model '
+            f'({", ".join(orphans)}), whose values would be deleted without being archived. {DIVERGENCE_CAUSE}'
+        )
+
+    dropped = policy.get_dropped_fields()
+    if dropped:
+        logger.info(
+            'Archive policy %s skips the saved fields that left the model and table: %s.', policy, ', '.join(dropped)
         )
 
     saved_types = policy.config['schema']
     changed_types = [
-        f'{column} {saved_types[column]} -> {type_name}'
+        f'{column} {saved_types.get(column, "(new)")} -> {type_name}'
         for column, type_name in policy.get_column_types().items()
-        if type_name != compact_type(saved_types[column])
+        if column not in saved_types or type_name != compact_type(saved_types[column])
     ]
     if changed_types:
         # NOTE: The policy keeps the types of its last save and each file the ones it was written with, so this tells
@@ -350,24 +399,22 @@ def _archive_policy(storage, policy):
     info = policy.get_archive_info()
     model = info['model']
     folder = model_folder(model)
-    column_names = list(info['schema'])
-    json_columns = set(info['json_columns'])
-    long_columns = _long_columns(info)
     pk = model._meta.pk.attname
+    long_columns = _long_columns(info)
     # NOTE: The long columns are read when each file is written, the rest comes from the cursor (what the rows were
     # when it started, like the pks), so what deleting the previous files changes in the rows (e.g. a foreign key to
     # the table itself set to null) is not written
-    short_columns = [column for column in column_names if column not in long_columns]
-    query_fields = short_columns if pk in short_columns else [*short_columns, pk]
+    short_columns = [column for column in info['schema'] if column not in long_columns]
 
     rows = model.objects.filter(
         info['filter']
     ).order_by(*info['ordering'])
 
     columns, pks, text_bytes = {column: [] for column in short_columns}, [], 0
-    for row in rows.values(*query_fields, **{TEXT_BYTES: _text_bytes(info, long_columns)}).iterator(chunk_size=512):
+    values = _values(info, rows, short_columns, **{TEXT_BYTES: _text_bytes(info, long_columns)})
+    for row in values.iterator(chunk_size=READ_BATCH_SIZE):
         for column in short_columns:
-            columns[column].append(_to_parquet_value(row[column], column in json_columns))
+            columns[column].append(_file_value(info, row, column))
         pks.append(row[pk])
         text_bytes += row[TEXT_BYTES]
 

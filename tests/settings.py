@@ -46,3 +46,14 @@ STORAGES = {
     'default': {'BACKEND': 'django.core.files.storage.InMemoryStorage'},
     'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'},
 }
+
+# NOTE: The archive policies of the tests leave these fields out on purpose, which only the code can tell
+PARQUET_ARCHIVE_COLUMNS = {
+    'example.apirequest': {
+        'fields': [
+            'id', 'requested_at', 'url', 'method', 'body', 'status_code', 'amount', 'success', 'reference_date',
+            'customer', 'retry_of',
+        ],
+        'exclude': ['headers', 'duration', 'external_code'],
+    },
+}
