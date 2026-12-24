@@ -4,8 +4,9 @@ from django.db import DatabaseError, transaction
 
 HINT = (
     'Declare the columns of the model in PARQUET_ARCHIVE_COLUMNS: "fields" archives them and "exclude" leaves them '
-    'out, "filter" and "ordering" replace the saved ones. Or deactivate the policy. Saving it again in the admin '
-    'updates the saved types but keeps the saved columns, so a new field stays out.'
+    'out, "filter" and "ordering" replace the saved ones, and "ignore_db_columns" takes the columns of the table that '
+    'are not in the model. Or deactivate the policy. Saving it again in the admin updates the saved types but keeps '
+    'the saved columns, so a new field stays out.'
 )
 REMOVED_MODEL_HINT = (
     'When the model was renamed, keep the policy: the migrate that renames it also renames its content type, which '
@@ -13,7 +14,7 @@ REMOVED_MODEL_HINT = (
 )
 WILDCARD_IGNORED_COLUMNS = (
     'ignore_db_columns in PARQUET_ARCHIVE_COLUMNS["*"] would delete the values of those columns in every archived '
-    'table without archiving them, declare it in the column spec of each model.'
+    'table without archiving them, declare it in the column spec of each model'
 )
 
 
@@ -101,7 +102,7 @@ def check_column_specs(app_configs=None, **kwargs):
             continue
         if label == '*':
             if spec.get('ignore_db_columns'):
-                errors.append(Error(WILDCARD_IGNORED_COLUMNS, id='parquet_archive.E004'))
+                errors.append(Error(f'{WILDCARD_IGNORED_COLUMNS}.', id='parquet_archive.E004'))
             # NOTE: Django only takes a field named id as the primary key. One with another name in the exclude of '*'
             # stops the policy of its model (see spec_problems)
             if 'id' in spec.get('exclude', []):

@@ -4,6 +4,7 @@ from functools import reduce
 
 from dateutil.relativedelta import relativedelta
 
+from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import FieldDoesNotExist
 from django.db import connections, models, router
@@ -12,9 +13,10 @@ from django.db.models.constants import LOOKUP_SEP
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 
+from parquet_archive.checks import WILDCARD_IGNORED_COLUMNS
 from parquet_archive.conf import ALL_FIELDS, get_column_spec
 from parquet_archive.schema import (
-    DATE_FIELD_TYPES, field_of_path, polars_type_for_field, to_polars_schema, widens
+    DATE_FIELD_TYPES, field_of_path, polars_type_for_field, repeats_rows, to_polars_schema, widens
 )
 
 INDEXING_RETRY_AFTER = timedelta(hours=1)
@@ -102,6 +104,13 @@ def spec_problems(model, spec):
         for item in spec.get('ordering', [])
         if item != '?' and field_of_path(model, item.removeprefix('-')) is None
     ]
+    problems += [
+        f'{path} in the {key} of the column spec goes through a relation with many rows, which would repeat the '
+        'archived rows'
+        for key in ('filter', 'ordering')
+        for path in spec.get(key, [])
+        if repeats_rows(model, path.removeprefix('-'))
+    ]
     return problems
 
 
@@ -110,15 +119,27 @@ def _is_date_field(field):
 
 
 def table_columns(model):
-    """Columns of the model's tables in the database (its own and those of its parents)."""
+    """Columns of the model's tables in the database (its own and those of its parents), as (table, column) pairs."""
     connection = connections[router.db_for_write(model)]
-    tables = [model._meta.db_table, *(parent._meta.db_table for parent in model._meta.get_parent_list())]
+    tables = dict.fromkeys([model, *model._meta.get_parent_list()])
+    columns = []
     with connection.cursor() as cursor:
-        return [
-            column.name
-            for table in tables
-            for column in connection.introspection.get_table_description(cursor, table)
-        ]
+        for table in dict.fromkeys(table_model._meta.db_table for table_model in tables):
+            # NOTE: Not the introspection of Django, which does not find a table of another schema (e.g. a db_table
+            # like 'audit"."request')
+            cursor.execute(f'SELECT * FROM {connection.ops.quote_name(table)} WHERE 1 = 0')
+            columns += [(table, column[0]) for column in cursor.description]
+    return columns
+
+
+def orphan_columns(model, columns, ignored):
+    """
+    Columns of table_columns that no field of the model maps to, e.g. the code
+    is older than the migrations applied or a field was removed only from the
+    model. Their values would be deleted with the rows without being archived.
+    """
+    known = {(field.model._meta.db_table, field.column) for field in model._meta.concrete_fields}
+    return [column for table, column in columns if (table, column) not in known and column not in ignored]
 
 
 def excluded_names(model, spec):
@@ -233,30 +254,22 @@ class ArchivePolicy(models.Model):
     def get_filter_fields(self):
         """Date fields of the filter: the ones of the column spec in the code, when it has them, or the saved ones."""
         spec = get_column_spec(self.content_type) or {}
-        if 'filter' in spec:
-            return spec['filter']
-        dropped = self.get_dropped_fields()
-        return [path for path in self.config['filter']['fields'] if path not in dropped]
+        return spec.get('filter', self.config['filter']['fields'])
 
     def get_dropped_fields(self):
         """
-        Saved columns and saved fields of the filter that are no longer fields
-        of the model, by name (never a path of a relation), e.g. after a
-        RemoveField: the policy skips them, and model_problems stops it while
-        the table still has their column. The filter keeps at least one field,
-        and a column spec with fields replaces the saved columns.
+        Saved columns that are no longer fields of the model, by name (never a
+        path of a relation), e.g. after a RemoveField: the policy skips them,
+        and model_problems stops it while the table still has their column. A
+        column spec with fields replaces the saved columns.
         """
         model = self.content_type.model_class()
         spec = get_column_spec(self.content_type) or {}
-        columns = [] if 'fields' in spec else list(self.config['schema'])
-        filter_fields = [] if 'filter' in spec else self.config['filter']['fields']
-        dropped = [
-            name for name in dict.fromkeys([*columns, *filter_fields])
-            if model is not None and LOOKUP_SEP not in name and field_of_path(model, name) is None
+        if model is None or 'fields' in spec:
+            return []
+        return [
+            name for name in self.config['schema'] if LOOKUP_SEP not in name and field_of_path(model, name) is None
         ]
-        if filter_fields and set(filter_fields) <= set(dropped):
-            return [name for name in dropped if name not in filter_fields]
-        return dropped
 
     def get_ordering(self):
         """Ordering of the files: the one of the column spec in the code, when it has one, or the saved one."""
@@ -309,14 +322,14 @@ class ArchivePolicy(models.Model):
         """
         What in the policy no longer matches its model, so its table is not
         archived until the code or the policy changes: the model removed from
-        the project, a saved column of a relation path removed, a field
-        removed from the model whose column is still in the table (see
-        get_dropped_fields), a field outside the saved columns (without a
-        column spec in the code), a field whose type the archive does not
-        support, a field whose current type does not widen the saved one (see
-        widens; not on PostgreSQL), or a field of the ordering or the last of
-        the filter removed. Empty when the policy can run. A field whose type
-        changed is archived with its current type (see get_column_types).
+        the project, a saved column of a relation path removed, a column of
+        the table that no field maps to (see orphan_columns), a field outside
+        the saved columns (without a column spec in the code), a field whose
+        type the archive does not support, a field whose current type does not
+        widen the saved one (see widens; not on PostgreSQL), or a field of the
+        filter or of the ordering removed. Empty when the policy can run. A
+        field whose type changed is archived with its current type (see
+        get_column_types).
         """
         model = self.content_type.model_class()
         if model is None:
@@ -329,6 +342,9 @@ class ArchivePolicy(models.Model):
         if problems:
             return problems
         problems = spec_problems(model, spec) if spec else []
+        # NOTE: E004 also stops it only in the checks. The spec is the object of '*' when the model has none of its own
+        if spec.get('ignore_db_columns') and spec is settings.PARQUET_ARCHIVE_COLUMNS.get('*'):
+            problems.append(WILDCARD_IGNORED_COLUMNS)
         if 'fields' in spec:
             columns = {
                 column: self.config['schema'][column]
@@ -344,14 +360,13 @@ class ArchivePolicy(models.Model):
             columns = {
                 column: type_name for column, type_name in self.config['schema'].items() if column not in exclude
             }
+        orphans = orphan_columns(model, table_columns(model), spec.get('ignore_db_columns', []))
+        if orphans:
+            problems.append(
+                f'its table has columns that are not in the model ({", ".join(orphans)}), whose values would be '
+                'deleted without being archived'
+            )
         dropped = self.get_dropped_fields()
-        if dropped:
-            # NOTE: e.g. the code deployed before the migrate that removes the field: the column still has its values
-            in_table = set(table_columns(model))
-            problems += [
-                f'{name} is no longer in the model, but its table still has the column'
-                for name in dropped if name in in_table
-            ]
         # NOTE: PostgreSQL returns the decimals and dates as the column holds them, so the write guard sees any value
         # that the current type would cut; the converters of SQLite and Oracle cut them when reading, before the guard
         narrowing_stops = connections[router.db_for_read(model)].vendor != 'postgresql'

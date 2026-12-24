@@ -211,6 +211,22 @@ def field_of_path(model, path):
     return field
 
 
+def repeats_rows(model, path):
+    """Whether a lookup path of the model goes through a relation with many rows, whose join repeats its rows."""
+    opts = model._meta
+    for name in path.split(LOOKUP_SEP):
+        try:
+            field = opts.pk if name == 'pk' else opts.get_field(name)
+        except FieldDoesNotExist:
+            return False
+        if field.related_model is None:
+            return False
+        if field.one_to_many or field.many_to_many:
+            return True
+        opts = field.related_model._meta
+    return False
+
+
 def relations_blocking_delete(model):
     """
     Relations that make it unsafe to delete the model's rows after archiving them:

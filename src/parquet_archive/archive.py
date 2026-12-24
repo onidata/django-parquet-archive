@@ -18,9 +18,8 @@ from django.db.models import Func, IntegerField, TextField, Value
 from django.db.models.functions import Cast, Coalesce
 from django.utils import timezone
 
-from parquet_archive.checks import WILDCARD_IGNORED_COLUMNS
-from parquet_archive.conf import get_column_spec, get_storage
-from parquet_archive.models import ArchiveFile, ArchivePolicy, table_columns
+from parquet_archive.conf import get_storage
+from parquet_archive.models import ArchiveFile, ArchivePolicy
 from parquet_archive.query import FILE_COLUMN, READ_ERRORS, ArchiveFolder
 from parquet_archive.schema import compact_type, field_of_path, index_value, model_folder, new_parquet_path
 
@@ -293,8 +292,11 @@ def _write_and_delete(storage, folder, info, columns, pks, text_bytes):
     if not pks:
         # NOTE: Every row of the file left the table (or the filter) after the cursor read it
         return 0
-    dates = [value for value in columns[info['index_field']] if value is not None] if info['index_field'] else []
     data_frame = _unchanged_data_frame(columns, info['schema'])
+    # NOTE: The dates of the file and not of the rows, like index_files: a column that is still a date is written as a
+    # datetime at midnight UTC
+    dates = data_frame[info['index_field']] if info['index_field'] else pl.Series([])
+    min_date, max_date = _stats_value(dates.min()), _stats_value(dates.max())
     # NOTE: Writing takes a few times the size of the frame, so the values that are now in it are dropped first
     del columns
     # NOTE: Statistics add about a quarter to the memory of writing a file of long texts, and with one row group per
@@ -306,8 +308,8 @@ def _write_and_delete(storage, folder, info, columns, pks, text_bytes):
         defaults={
             'rows': len(pks),
             'field': info['index_field'] or '',
-            'min_date': index_value(min(dates)) if dates else None,
-            'max_date': index_value(max(dates)) if dates else None,
+            'min_date': min_date,
+            'max_date': max_date,
         },
     )
     # NOTE: Deletes exactly what was just written by the pks (and not by the filter): a failure halfway
@@ -335,17 +337,6 @@ def archive_tables(model_names=None):
     )
 
 
-def _orphan_columns(model, ignored):
-    """
-    Columns of the model's tables (its own and those of its parents) that no
-    field of the model maps to, e.g. the code is older than the migrations
-    applied or a field was removed only from the model. Their values would be
-    deleted with the rows without being archived.
-    """
-    known = {field.column for field in model._meta.concrete_fields}
-    return [column for column in table_columns(model) if column not in known and column not in ignored]
-
-
 def _archive_policy(storage, policy):
     if policy.content_type.model_class() is None:
         # NOTE: Not an error: the data of a removed model is gone with its table, and the run of every day would fail
@@ -361,18 +352,6 @@ def _archive_policy(storage, policy):
         raise ArchiveError(
             f'Archive policy {policy} no longer matches its model, fix PARQUET_ARCHIVE_COLUMNS or save the policy '
             f'again in the admin: {"; ".join(problems)}.'
-        )
-
-    spec = get_column_spec(policy.content_type) or {}
-    # NOTE: E004 stops it in the checks, which call_command('migrate') and --skip-checks skip. The spec is the
-    # object of '*' when the model has none of its own
-    if spec.get('ignore_db_columns') and spec is settings.PARQUET_ARCHIVE_COLUMNS.get('*'):
-        raise ArchiveError(f'Archive policy {policy} was not archived: {WILDCARD_IGNORED_COLUMNS}')
-    orphans = _orphan_columns(policy.content_type.model_class(), spec.get('ignore_db_columns', []))
-    if orphans:
-        raise ArchiveError(
-            f'Archive policy {policy} was not archived: its table has columns that are not in the model '
-            f'({", ".join(orphans)}), whose values would be deleted without being archived. {DIVERGENCE_CAUSE}'
         )
 
     dropped = policy.get_dropped_fields()

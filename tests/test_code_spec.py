@@ -1,5 +1,6 @@
 import io
 from datetime import date
+from unittest.mock import patch
 
 from dateutil.relativedelta import relativedelta
 from parameterized import parameterized
@@ -16,7 +17,7 @@ from django.utils import timezone
 
 from parquet_archive.archive import ArchiveError, archive_tables
 from parquet_archive.conf import get_storage
-from parquet_archive.models import ArchivePolicy
+from parquet_archive.models import ArchivePolicy, table_columns
 from parquet_archive.query import ArchiveFolder
 from tests.base import SAVED_COLUMNS, ArchiveStorageMixin, create_policy
 from tests.example.models import ApiRequest, Delivery
@@ -246,7 +247,27 @@ class CodeSpecTest(ArchiveStorageMixin, TestCase):
 
         self.assertFalse(ApiRequest.objects.exists())
 
-    def test_column_of_a_parent_table_not_in_the_model_stops_the_policy(self):
+    def test_column_not_in_the_model_is_a_problem_of_the_policy(self):
+        self._add_column('example_apirequest', 'legacy_note')
+
+        with self.settings(PARQUET_ARCHIVE_COLUMNS=ALL):
+            self.assertEqual(self.policy.model_problems(), [
+                'its table has columns that are not in the model (legacy_note), whose values would be deleted without '
+                'being archived'
+            ])
+
+    def test_table_of_another_schema(self):
+        table = 'public"."example_apirequest' if connection.vendor == 'postgresql' else 'main"."example_apirequest'
+        self._add_column('example_apirequest', 'legacy_note')
+
+        with patch.object(ApiRequest._meta, 'db_table', table):
+            columns = [column for _table, column in table_columns(ApiRequest)]
+
+        self.assertIn('requested_at', columns)
+        self.assertIn('legacy_note', columns)
+
+    @parameterized.expand([('removed_from_state',), ('address',)])
+    def test_column_of_a_parent_table_not_in_the_model_stops_the_policy(self, column):
         ArchivePolicy.objects.all().delete()
         config = {
             'rows_per_file': 10,
@@ -256,13 +277,13 @@ class CodeSpecTest(ArchiveStorageMixin, TestCase):
         }
         ArchivePolicy.objects.create(content_type=ContentType.objects.get_for_model(Delivery), config=config)
         Delivery.objects.create(happened_at=timezone.now() - relativedelta(months=6), address='x')
-        self._add_column('example_event', 'removed_from_state')
+        self._add_column('example_event', column)
 
         with self.assertRaises(ArchiveError), self.assertLogs('parquet_archive.archive', level='ERROR') as logs:
             archive_tables()
 
         self.assertTrue(Delivery.objects.exists())
-        self.assertIn('removed_from_state', '\n'.join(logs.output))
+        self.assertIn(f'not in the model ({column})', '\n'.join(logs.output))
 
     @override_settings(PARQUET_ARCHIVE_COLUMNS=SAVED_COLUMNS)
     def test_saved_column_that_left_the_model_but_not_the_table_stops_the_policy(self):
@@ -271,9 +292,26 @@ class CodeSpecTest(ArchiveStorageMixin, TestCase):
         self.policy.config['schema']['gone_note'] = 'String'
         self.policy.save()
 
-        self.assertEqual(
-            self.policy.model_problems(), ['gone_note is no longer in the model, but its table still has the column']
-        )
+        self.assertEqual(self.policy.model_problems(), [
+            'its table has columns that are not in the model (gone_note), whose values would be deleted without being '
+            'archived'
+        ])
+
+    def test_ignored_saved_column_that_left_the_model_but_not_the_table_is_skipped(self):
+        self._add_column('example_apirequest', 'gone_note')
+        self.policy.config['schema']['gone_note'] = 'String'
+        self.policy.save()
+        spec = {
+            'example.apirequest': {
+                'exclude': ['headers', 'duration', 'external_code'], 'ignore_db_columns': ['gone_note']
+            },
+        }
+
+        with self.settings(PARQUET_ARCHIVE_COLUMNS=spec):
+            self.assertEqual(self.policy.model_problems(), [])
+            archive_tables()
+
+        self.assertNotIn('gone_note', self._archived_columns())
 
     @override_settings(PARQUET_ARCHIVE_COLUMNS=SAVED_COLUMNS)
     def test_saved_column_that_left_the_model_and_the_table_is_skipped(self):
@@ -320,6 +358,20 @@ class CodeSpecTest(ArchiveStorageMixin, TestCase):
             f'{prefix}customer__gone_at in the filter of the column spec is not a date field of the model.',
             f'{prefix}-gone_at in the ordering of the column spec is not a field of the model.',
             f'{prefix}customer__gone in the ordering of the column spec is not a field of the model.',
+        ])
+
+    def test_filter_and_ordering_that_repeat_the_rows_fail_the_check(self):
+        spec = {
+            'fields': '__all__', 'exclude': ['external_code'],
+            'filter': ['requested_at', 'retry_of__requested_at', 'retries__requested_at'],
+            'ordering': ['customer__name', '-customer__requests__requested_at'],
+        }
+
+        prefix = 'The column spec of example.apirequest does not match the model: '
+        suffix = 'goes through a relation with many rows, which would repeat the archived rows.'
+        self.assertEqual(self._spec_errors({'example.apirequest': spec}), [
+            f'{prefix}retries__requested_at in the filter of the column spec {suffix}',
+            f'{prefix}-customer__requests__requested_at in the ordering of the column spec {suffix}',
         ])
 
     def test_empty_filter_fails_the_check(self):

@@ -226,16 +226,17 @@ class ModelProblemsTest(TestCase):
     def test_problems(self, _, config, problem):
         self.assertEqual(self._policy(**config).model_problems(), [problem])
 
-    def test_saved_column_and_filter_field_that_left_the_model_and_the_table_are_skipped(self):
-        policy = self._policy(
-            schema={**SCHEMA, 'gone': 'String'},
-            filter={**API_REQUEST_CONFIG['filter'], 'fields': ['requested_at', 'gone_at']},
-        )
+    def test_saved_column_that_left_the_model_and_the_table_is_skipped(self):
+        policy = self._policy(schema={**SCHEMA, 'gone': 'String'})
 
         self.assertEqual(policy.model_problems(), [])
-        self.assertEqual(policy.get_dropped_fields(), ['gone', 'gone_at'])
+        self.assertEqual(policy.get_dropped_fields(), ['gone'])
         self.assertNotIn('gone', policy.get_schema_fields())
-        self.assertEqual(policy.get_filter_fields(), ['requested_at'])
+
+    def test_filter_field_that_left_the_model_is_a_problem(self):
+        policy = self._policy(filter={**API_REQUEST_CONFIG['filter'], 'fields': ['requested_at', 'gone_at']})
+
+        self.assertEqual(policy.model_problems(), ['gone_at is no longer in the model'])
 
     @override_settings(PARQUET_ARCHIVE_COLUMNS={})
     def test_saved_column_of_an_unsupported_type_is_a_problem(self):

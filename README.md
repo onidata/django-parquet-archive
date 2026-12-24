@@ -180,11 +180,13 @@ archived, with an error in the log, and the other tables are still archived:
   still have values of the saved type (e.g. a code rollback), and some
   backends change them when reading, before the check above sees them. In
   PostgreSQL only that check stops the table;
-- a saved column whose field is no longer in the model while the table still
-  has the column (e.g. the code deployed before the migration): archiving
-  without it would lose its data;
-- a field of the ordering or the last field of the filter no longer in the
-  model: saving the policy, the admin asks for another one;
+- a column of the table that no field of the model maps to (e.g. the code that
+  removes a field deployed before its migration, or a column created outside
+  Django): its values would be deleted without being archived, unless it is in
+  `ignore_db_columns`;
+- a field of the filter or of the ordering no longer in the model: declare
+  `filter` or `ordering` in the code, or save the policy, where the admin asks
+  for another one;
 - a field whose type the archive does not support.
 
 A saved column that left both the model and the table is skipped, with a line
@@ -249,9 +251,13 @@ merged). Each entry takes:
   Without `fields`, the saved columns of the policy are archived less the
   excluded ones, and a field in neither stops the policy;
 - `exclude`: fields left out of the files, whose values are deleted with the
-  rows. The primary key is always saved and cannot be excluded;
+  rows. The primary key is always saved and cannot be excluded. Excluding the
+  date field of the ordering turns off the *Index of the archive files* of the
+  model, and the pages of its archive read every file;
 - `filter`: date fields, as in the form (e.g. `order__cancelled_at`), that
-  replace the saved ones;
+  replace the saved ones. A path through a relation with many rows (e.g. a
+  reverse foreign key) is refused, here and in `ordering`: it would repeat the
+  archived rows;
 - `ordering`: replaces the saved ordering;
 - `ignore_db_columns`: columns of the table that no field of the model maps to
   (e.g. created outside Django) and whose values may be deleted with the rows

@@ -260,20 +260,30 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
 
         self.assertEqual(list(ApiRequest.objects.all()), [self.recent])
 
-    def test_policy_whose_filter_field_left_the_model_and_the_table_is_archived_by_the_others(self):
-        policy = ArchivePolicy.objects.get()
-        policy.config['filter']['fields'] = ['requested_at', 'gone_at']
-        policy.save()
+    def test_dates_of_the_index_are_the_ones_written_in_the_file(self):
+        file_value = archive._file_value
 
-        with self.assertLogs('parquet_archive.archive', level='INFO') as logs:
+        def date_of_a_column_not_migrated(info, row, column):
+            value = file_value(info, row, column)
+            return value.date() if column == 'requested_at' else value
+
+        with patch('parquet_archive.archive._file_value', side_effect=date_of_a_column_not_migrated):
             archive_tables()
 
-        self.assertEqual(list(ApiRequest.objects.all()), [self.recent])
-        self.assertIn('skips the saved fields that left the model and table: gone_at.', '\n'.join(logs.output))
+        dates = list(ArchiveFile.objects.order_by('path').values_list('path', 'min_date', 'max_date'))
+        ArchiveFile.objects.all().delete()
+        index_files()
+        self.assertEqual(
+            list(ArchiveFile.objects.order_by('path').values_list('path', 'min_date', 'max_date')), dates
+        )
 
-    def test_policy_whose_only_filter_field_left_the_model_is_not_archived(self):
+    @parameterized.expand([
+        ('one_of_the_fields', ['requested_at', 'gone_at']),
+        ('the_only_field', ['gone_at']),
+    ])
+    def test_policy_whose_filter_field_left_the_model_is_not_archived(self, _, fields):
         policy = ArchivePolicy.objects.get()
-        policy.config['filter']['fields'] = ['gone_at']
+        policy.config['filter']['fields'] = fields
         policy.save()
 
         with self.assertLogs('parquet_archive.archive', level='ERROR') as logs, self.assertRaises(ArchiveError):
