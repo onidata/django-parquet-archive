@@ -28,6 +28,35 @@ class ArchivePolicyTest(TestCase):
         self.assertEqual(info['schema']['amount'], pl.Decimal(precision=14, scale=2))
         self.assertEqual(info['schema']['reference_date'], pl.Date)
 
+    def test_get_archive_info_uses_the_current_type_of_each_field(self):
+        schema = {**API_REQUEST_CONFIG['schema'], 'amount': 'Decimal(4,1)', 'id': 'Int64', 'headers': 'String'}
+        policy = create_policy(config={**API_REQUEST_CONFIG, 'schema': schema})
+
+        info = policy.get_archive_info()
+
+        policy.refresh_from_db()
+        self.assertEqual(info['schema']['amount'], pl.Decimal(precision=14, scale=2))
+        self.assertEqual(info['schema']['id'], pl.String)
+        self.assertEqual(info['json_columns'], ['headers'])
+        self.assertEqual(policy.config['schema'], schema)
+
+    def test_get_column_types_of_columns_that_are_not_fields_of_the_model(self):
+        schema = {'pk': 'String', 'requested_at': 'Datetime', 'customer': 'String', 'customer__name': 'Int64'}
+        policy = create_policy(config={**API_REQUEST_CONFIG, 'schema': schema})
+
+        self.assertEqual(
+            policy.get_column_types(),
+            {'requested_at': 'Datetime', 'pk': 'String', 'customer': 'Int64', 'customer__name': 'String'}
+        )
+
+    def test_get_column_types_keeps_the_saved_type_of_a_column_without_a_current_one(self):
+        schema = {**API_REQUEST_CONFIG['schema'], 'gone': 'Float64', 'external_code': 'String'}
+        policy = create_policy(config={**API_REQUEST_CONFIG, 'schema': schema})
+
+        types = policy.get_column_types()
+
+        self.assertEqual((types['gone'], types['external_code']), ('Float64', 'String'))
+
     def test_get_archive_info_keeps_columns_in_model_order(self):
         # NOTE: Postgres jsonb does not keep the key order and it defines the parquet columns
         shuffled_schema = dict(reversed(API_REQUEST_CONFIG['schema'].items()))
@@ -108,15 +137,30 @@ class ModelProblemsTest(TestCase):
     def test_policy_that_matches_its_model(self):
         self.assertEqual(self._policy().model_problems(), [])
 
-    def test_type_changed_in_the_model_is_not_followed_by_itself(self):
-        schema = {**API_REQUEST_CONFIG['schema'], 'amount': 'Decimal(10,2)'}
+    def test_type_widened_in_the_model_is_not_a_problem(self):
+        schema = {**API_REQUEST_CONFIG['schema'], 'amount': 'Decimal(10, 2)', 'id': 'Int64', 'requested_at': 'Date'}
         policy = self._policy(schema=schema)
 
         problems = policy.model_problems()
 
         policy.refresh_from_db()
-        self.assertEqual(problems, ['amount is saved as Decimal(10,2) but the field is now Decimal(14,2)'])
+        self.assertEqual(problems, [])
         self.assertEqual(policy.config['schema'], schema)
+
+    @parameterized.expand([
+        ('amount', 'Decimal(18,4)', 'Decimal(14,2)'),
+        ('amount', 'Decimal(14,3)', 'Decimal(14,2)'),
+        ('reference_date', 'Datetime', 'Date'),
+        ('status_code', 'Float64', 'Int64'),
+        ('headers', 'String', 'Json'),
+        ('url', 'Json', 'String'),
+    ])
+    def test_type_narrowed_in_the_model_is_a_problem(self, column, saved_type, current_type):
+        policy = self._policy(schema={**API_REQUEST_CONFIG['schema'], column: saved_type})
+
+        self.assertEqual(policy.model_problems(), [
+            f'{column} is saved as {saved_type} but the field is now {current_type}, which could cut the values'
+        ])
 
     def test_schema_may_name_a_foreign_key_by_its_field_name(self):
         schema = {key: value for key, value in API_REQUEST_CONFIG['schema'].items() if key != 'customer_id'}

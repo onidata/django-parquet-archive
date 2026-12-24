@@ -211,13 +211,61 @@ class ArchivePolicyHistoryTest(SuperuserMixin, TestCase):
             'columns': [field for field in API_REQUEST_CONFIG['schema'] if field != 'id'],
         })
 
-        # NOTE: The history is the admin's own, without the previous values
         change = LogEntry.objects.get(object_id=policy.pk)
         self.assertEqual(change.action_flag, CHANGE)
         self.assertEqual(change.user.username, 'admin')
-        self.assertEqual(change.get_change_message(), 'Changed Active and Keep for.')
+        self.assertEqual(change.get_change_message(), 'Changed Active and filter.keep_for: 3 -> 6.')
         history_url = reverse('admin:parquet_archive_archivepolicy_history', args=(policy.pk,))
-        self.assertContains(self.client.get(history_url), 'Changed Active and Keep for.')
+        self.assertContains(self.client.get(history_url), 'Changed Active and filter.keep_for: 3 -&gt; 6.')
+
+    def _save(self, policy, **data):
+        url = reverse('admin:parquet_archive_archivepolicy_change', args=(policy.pk,))
+        self.client.post(url, {
+            'active': 'on',
+            'date_fields': ['requested_at'],
+            'keep_for': 3,
+            'unit': 'months',
+            'rows_per_file': 2,
+            'ordering': '-requested_at',
+            'columns': [field for field in API_REQUEST_CONFIG['schema'] if field != 'id'],
+            **data,
+        })
+        return LogEntry.objects.get(object_id=policy.pk).get_change_message()
+
+    def test_records_the_types_that_saving_changed(self):
+        policy = create_policy(config={
+            **API_REQUEST_CONFIG, 'schema': {**API_REQUEST_CONFIG['schema'], 'amount': 'Decimal(10, 2)'}
+        })
+
+        message = self._save(policy)
+
+        self.assertEqual(message, 'Changed schema.amount: Decimal(10, 2) -> Decimal(14,2).')
+
+    def test_records_the_columns_added_and_removed(self):
+        policy = create_policy(config={
+            **API_REQUEST_CONFIG, 'schema': {**API_REQUEST_CONFIG['schema'], 'removed_field': 'String'}
+        })
+        columns = [field for field in API_REQUEST_CONFIG['schema'] if field not in ('id', 'amount')]
+
+        message = self._save(policy, columns=[*columns, 'duration'], ordering='requested_at')
+
+        self.assertEqual(
+            message,
+            'Changed ordering: ["-requested_at"] -> ["requested_at"], schema.duration added: Duration, '
+            'schema.amount removed: Decimal(14,2) and schema.removed_field removed: String.'
+        )
+
+    def test_type_saved_with_spaces_is_not_a_change(self):
+        policy = create_policy(config={
+            **API_REQUEST_CONFIG, 'schema': {**API_REQUEST_CONFIG['schema'], 'amount': 'Decimal(14, 2)'}
+        })
+
+        self.assertEqual(self._save(policy), 'No fields changed.')
+
+    def test_saving_without_changes(self):
+        policy = create_policy()
+
+        self.assertEqual(self._save(policy), 'No fields changed.')
 
 
 class ArchiveAdminMixinTest(SuperuserMixin, ArchivedRequestsMixin, TestCase):

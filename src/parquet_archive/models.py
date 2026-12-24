@@ -11,7 +11,7 @@ from django.db.models import F, Q
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 
-from parquet_archive.schema import field_of_path, polars_type_for_field, to_polars_schema
+from parquet_archive.schema import field_of_path, polars_type_for_field, to_polars_schema, widens
 
 INDEXING_RETRY_AFTER = timedelta(hours=1)
 
@@ -152,9 +152,12 @@ class ArchivePolicy(models.Model):
         What in the saved policy no longer matches its model, so its table is
         not archived until the policy is saved again in the admin, which
         builds it from the current fields: the model removed from the
-        project, a saved column whose field was removed, renamed or changed
-        type, a field whose type the archive does not support, or a field of
-        the filter or of the ordering removed. Empty when the policy can run.
+        project, a saved column whose field was removed or renamed, a field
+        whose type the archive does not support, a field whose current type
+        does not widen the saved one (see widens), or a field of the filter
+        or of the ordering removed. Empty when the policy can run. A field
+        whose type widened is archived with its current type (see
+        get_column_types).
         """
         model = self.content_type.model_class()
         if model is None:
@@ -173,9 +176,12 @@ class ArchivePolicy(models.Model):
             if current_type is None:
                 # NOTE: Fields with from_db_value (e.g. encrypted) would be archived as the decrypted object
                 problems.append(f'{column} has a type the archive does not support')
-            elif current_type != saved_type.replace(' ', ''):
-                # NOTE: Writing with the saved type could round the values (e.g. a decimal with more places)
-                problems.append(f'{column} is saved as {saved_type} but the field is now {current_type}')
+            elif not widens(saved_type, current_type):
+                # NOTE: The database may still hold the values of the saved type (e.g. a code rollback), and the
+                # converters of SQLite and Oracle cut them when reading, before the write guard
+                problems.append(
+                    f'{column} is saved as {saved_type} but the field is now {current_type}, which could cut the values'
+                )
 
         # NOTE: dict.fromkeys drops the paths both in the filter and in the ordering, and ? is a random ordering
         paths = dict.fromkeys([
@@ -199,9 +205,28 @@ class ArchivePolicy(models.Model):
         outside_model = [field for field in schema if field not in model_fields]
         return [field for field in model_fields if field in schema] + outside_model
 
+    def get_column_types(self):
+        """
+        Polars type name of each saved column, in the order of
+        get_schema_fields, from its current field: the types in the schema are
+        the ones of the last save, and a field whose type widened since then
+        is archived with the new one. A column without a current type (its
+        field removed or not supported) keeps the saved one, and
+        model_problems stops the archive of the policy, as it does when the
+        type narrowed.
+        """
+        model = self.content_type.model_class()
+        schema = self.config['schema']
+        types = {}
+        for column in self.get_schema_fields():
+            field = field_of_path(model, column) if model else None
+            current_type = polars_type_for_field(field) if field else None
+            types[column] = current_type or schema[column]
+        return types
+
     def get_archive_info(self):
         """Builds the dict in the format consumed by archive_tables."""
-        schema = self.config['schema']
+        types = self.get_column_types()
         return {
             'rows_per_file': self.config['rows_per_file'],
             'content_type': self.content_type,
@@ -209,8 +234,8 @@ class ArchivePolicy(models.Model):
             'model': self.content_type.model_class(),
             'filter': self.get_filter(),
             'ordering': self.config['ordering'],
-            'schema': to_polars_schema({field: schema[field] for field in self.get_schema_fields()}),
-            'json_columns': [field for field, type_name in schema.items() if type_name == 'Json'],
+            'schema': to_polars_schema(types),
+            'json_columns': [column for column, type_name in types.items() if type_name == 'Json'],
         }
 
 

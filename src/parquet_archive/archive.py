@@ -1,13 +1,16 @@
 import json
 import logging
+import math
 import tempfile
 import traceback
-from datetime import datetime, timedelta, timezone as dt_timezone
+from datetime import date, datetime, time, timedelta, timezone as dt_timezone
+from decimal import Decimal
 from functools import partial
 from uuid import UUID
 
 import polars as pl
 from celery.exceptions import SoftTimeLimitExceeded
+from polars.exceptions import PolarsError
 
 from django.conf import settings
 from django.core.files import File
@@ -20,7 +23,7 @@ from django.utils import timezone
 from parquet_archive.conf import get_storage
 from parquet_archive.models import ArchiveFile, ArchivePolicy
 from parquet_archive.query import FILE_COLUMN, READ_ERRORS, ArchiveFolder
-from parquet_archive.schema import field_of_path, index_value, model_folder, new_parquet_path
+from parquet_archive.schema import compact_type, field_of_path, index_value, model_folder, new_parquet_path
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +38,17 @@ PROGRESS_LOG_INTERVAL = timedelta(minutes=5)
 FILE_TEXT_LIMIT = 64 * 1024 * 1024
 
 TEXT_BYTES = 'archive_text_bytes'
+
+UNCHANGED_TYPES = (pl.String, pl.Boolean, pl.Int64)
+
+# NOTE: Without PanicException (it derives from BaseException): polars turns a signal received while it converts the
+# values into a panic, so catching it would also catch SoftTimeLimitExceeded and KeyboardInterrupt
+POLARS_ERRORS = (TypeError, PolarsError)
+
+DIVERGENCE_CAUSE = (
+    'The database columns may not match the model (e.g. a migration not applied or reverted, or a column changed by '
+    'hand).'
+)
 
 
 class ArchiveError(Exception):
@@ -79,6 +93,107 @@ def get_archive_infos(model_names=None):
     them by the lowercase model name (ContentType.model), e.g. ['apirequest'].
     """
     return [policy.get_archive_info() for policy in _policies(model_names).filter(active=True)]
+
+
+def _instant(value):
+    """A date as its midnight and a datetime with time zone in UTC, without it (see ArchiveQuery)."""
+    if type(value) is date:
+        return datetime.combine(value, time.min)
+    if isinstance(value, datetime) and timezone.is_aware(value):
+        return value.astimezone(dt_timezone.utc).replace(tzinfo=None)
+    return value
+
+
+def _number(value):
+    # NOTE: A float is compared by its shortest repr, the one it is read back with (0.1 is the decimal 0.1)
+    return Decimal(repr(value)) if isinstance(value, float) else value
+
+
+def _is_nan(value):
+    return isinstance(value, float) and math.isnan(value) or isinstance(value, Decimal) and value.is_nan()
+
+
+def _same_value(value, written):
+    """Whether polars kept the value, comparing numbers by value (1.10 is 1.1) and datetimes by instant."""
+    if isinstance(value, datetime) or isinstance(written, datetime):
+        return _instant(value) == _instant(written)
+    if _is_nan(value) or _is_nan(written):
+        return _is_nan(value) and _is_nan(written)
+    return _number(value) == _number(written)
+
+
+def _changed_columns(data_frame, columns):
+    """
+    Columns whose values polars changed when building the file, e.g. a decimal
+    with more places than the scale of the type (cut) or a datetime in a date
+    column (without the time), as 'column (type of the value written as type
+    of the column)'. Each column is read back to Python objects one at a time.
+    """
+    changed = []
+    for name, values in columns.items():
+        series = data_frame[name]
+        # NOTE: polars refuses a value of another type in these columns, so it never changes one
+        if series.dtype in UNCHANGED_TYPES:
+            continue
+        for value, written in zip(values, series.to_list()):
+            if not _same_value(value, written):
+                changed.append(f'{name} ({type(value).__name__} written as {series.dtype})')
+                break
+    return changed
+
+
+def _is_non_finite_decimal(value):
+    return isinstance(value, Decimal) and not value.is_finite()
+
+
+def _refuses(name, values, dtype):
+    try:
+        pl.DataFrame({name: values}, schema={name: dtype})
+    except POLARS_ERRORS:
+        return True
+    return False
+
+
+def _data_frame(columns, schema):
+    """
+    DataFrame of the columns with the archive types. When polars refuses a
+    value (e.g. text in an Int64 column), the columns are built again one at
+    a time to name the ones it refuses. A decimal NaN or infinity is refused
+    before, because polars panics on it.
+    """
+    non_finite = [
+        name for name, values in columns.items()
+        if isinstance(schema[name], pl.Decimal) and any(map(_is_non_finite_decimal, values))
+    ]
+    if non_finite:
+        raise ArchiveError(
+            f'The values of {", ".join(non_finite)} have a decimal NaN or infinity, which polars cannot write, and '
+            'their rows were not archived.'
+        )
+    try:
+        return pl.DataFrame(columns, schema=schema)
+    except POLARS_ERRORS as error:
+        cause = type(error).__name__
+    # NOTE: Raised outside the except, because the message of polars has the value, which would go to the logs as the
+    # context of this error
+    refused = [f'{name} ({schema[name]})' for name, values in columns.items() if _refuses(name, values, schema[name])]
+    raise ArchiveError(
+        f'Polars could not write the values of {", ".join(refused)} ({cause}), and their rows were not archived. '
+        f'{DIVERGENCE_CAUSE}'
+    )
+
+
+def _unchanged_data_frame(columns, schema):
+    """DataFrame of the columns, refused when polars changed a value (see _changed_columns)."""
+    data_frame = _data_frame(columns, schema)
+    changed = _changed_columns(data_frame, columns)
+    if changed:
+        # NOTE: The values are not in the message, which goes to the logs
+        raise ArchiveError(
+            f'The values of {", ".join(changed)} would change in the archive file, and their rows were not archived. '
+            f'{DIVERGENCE_CAUSE}'
+        )
+    return data_frame
 
 
 def _write_parquet(storage, folder, data_frame, statistics):
@@ -165,7 +280,7 @@ def _write_and_delete(storage, folder, info, columns, pks, text_bytes):
         # NOTE: Every row of the file left the table (or the filter) after the cursor read it
         return 0
     dates = [value for value in columns[info['index_field']] if value is not None] if info['index_field'] else []
-    data_frame = pl.DataFrame(columns, schema=info['schema'])
+    data_frame = _unchanged_data_frame(columns, info['schema'])
     # NOTE: Writing takes a few times the size of the frame, so the values that are now in it are dropped first
     del columns
     # NOTE: Statistics add about a quarter to the memory of writing a file of long texts, and with one row group per
@@ -215,6 +330,21 @@ def _archive_policy(storage, policy):
     if problems:
         raise ArchiveError(
             f'Archive policy {policy} no longer matches its model, save it again in the admin: {"; ".join(problems)}.'
+        )
+
+    saved_types = policy.config['schema']
+    changed_types = [
+        f'{column} {saved_types[column]} -> {type_name}'
+        for column, type_name in policy.get_column_types().items()
+        if type_name != compact_type(saved_types[column])
+    ]
+    if changed_types:
+        # NOTE: The policy keeps the types of its last save and each file the ones it was written with, so this tells
+        # when the archive started to write the types of a deploy
+        logger.info(
+            'Archive policy %s writes columns with types other than the saved ones: %s.',
+            policy,
+            ', '.join(changed_types),
         )
 
     info = policy.get_archive_info()

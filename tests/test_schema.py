@@ -10,7 +10,7 @@ from django.utils import timezone
 
 from parquet_archive.schema import (
     TIMESTAMPED_FILE_REGEX, date_field_paths, day_of, index_value, model_folder, new_parquet_path,
-    polars_type_for_field, relations_blocking_delete, sort_newest_first, to_polars_schema
+    polars_type_for_field, relations_blocking_delete, sort_newest_first, to_polars_schema, widens
 )
 from tests.example.models import ApiRequest, Customer, Order
 
@@ -122,6 +122,37 @@ class SchemaTest(SimpleTestCase):
             ['requested_at', 'reference_date', 'customer__registered_at', 'retry_of__requested_at',
              'retry_of__reference_date']
         )
+
+
+class WidensTest(SimpleTestCase):
+
+    @parameterized.expand([
+        ('same_type', 'Datetime', 'Datetime'),
+        ('same_decimal_with_spaces', 'Decimal(14, 2)', 'Decimal(14,2)'),
+        ('decimal_with_more_integer_digits', 'Decimal(14,2)', 'Decimal(18,2)'),
+        ('decimal_with_more_places', 'Decimal(14,2)', 'Decimal(15,3)'),
+        ('date_as_datetime', 'Date', 'Datetime'),
+        ('integer_as_text', 'Int64', 'String'),
+    ])
+    def test_widens(self, _, saved, current):
+        self.assertTrue(widens(saved, current))
+
+    @parameterized.expand([
+        ('decimal_with_fewer_integer_digits', 'Decimal(15,2)', 'Decimal(14,2)'),
+        ('decimal_with_fewer_places', 'Decimal(14,3)', 'Decimal(14,2)'),
+        ('decimal_with_more_places_and_fewer_integer_digits', 'Decimal(14,2)', 'Decimal(14,4)'),
+        ('datetime_as_date', 'Datetime', 'Date'),
+        ('decimal_as_integer', 'Decimal(14,2)', 'Int64'),
+        ('float_as_integer', 'Float64', 'Int64'),
+        ('float_as_decimal', 'Float64', 'Decimal(38,10)'),
+        ('integer_as_decimal', 'Int64', 'Decimal(38,0)'),
+        ('text_as_integer', 'String', 'Int64'),
+        ('text_as_json', 'String', 'Json'),
+        ('json_as_text', 'Json', 'String'),
+        ('duration_as_integer', 'Duration', 'Int64'),
+    ])
+    def test_does_not_widen(self, _, saved, current):
+        self.assertFalse(widens(saved, current))
 
 
 class RelationsBlockingDeleteTest(SimpleTestCase):

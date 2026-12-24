@@ -92,7 +92,8 @@ model:
 Only superusers create, change, delete or run policies, because they define
 which rows are deleted from the database. Other users with the view
 permission see the saved policy. Every change made in the admin is recorded
-in the admin's own history, with the user and the changed fields.
+in the admin's own history, with the user and what changed in the
+configuration.
 
 The form rejects models that other models reference with `CASCADE`,
 `PROTECT` or `RESTRICT`, or that have a `ManyToMany`: deleting the rows after
@@ -120,9 +121,10 @@ class Migration(migrations.Migration):
 ```
 
 The `schema` types are `String`, `Int64`, `Float64`, `Boolean`, `Date`,
-`Datetime`, `Duration`, `Json` and `Decimal(precision,scale)`. Use the type
-the admin shows for each field in the form: a policy whose types differ from
-those of its fields is not archived (see *Changes in the model*).
+`Datetime`, `Duration`, `Json` and `Decimal(precision,scale)`. The keys of
+`schema` are the saved columns; each column is archived with the type of its
+current field, and the saved types are the ones of the last save (the admin
+saves the type it shows for each field in the form).
 
 Each file has up to `rows_per_file` rows, which are deleted from the database
 by their primary keys right after the file is written. A file is closed earlier
@@ -151,12 +153,29 @@ later show up, and are empty in older files.
 
 ## Changes in the model
 
-A policy never changes by itself. When the saved policy no longer matches its
-model, that table is not archived, with an error in the log, and the other
-tables are still archived:
+A policy never changes by itself. A field whose type widens (a
+`DecimalField` with no fewer integer digits nor decimal places, a
+`DateField` that becomes a `DateTimeField`, an integer field that becomes
+text) is archived with its new type when the archive runs, without changing
+the policy: the type of each file is in the file itself, and the task logs at
+`INFO` the columns whose type differs from the saved one (the line only shows
+up when the project's `LOGGING` sends the `INFO` of `parquet_archive` to a
+handler). Before writing each file, the archive checks that no value
+changes in the file type (e.g. a decimal with more places than the field, or
+a datetime in a `DateField`), which happens when the database columns do not
+match the model: a migration not applied yet, or reverted, a column changed by
+hand. That table is not archived, with an error that names the columns and
+leaves the values out of the log, and the next run archives it once the
+database and the model match.
 
-- a saved column whose field changed type (e.g. a `DecimalField` with more
-  digits): writing with the saved type could round the values;
+When the saved policy no longer matches its model, that table is not
+archived, with an error in the log, and the other tables are still archived:
+
+- a saved column whose field narrowed its type (e.g. a decimal with fewer
+  places, a `DateTimeField` that becomes a `DateField`) or whose type goes
+  into or out of `Json`: the database may still have values of the saved type
+  (e.g. a code rollback), and some database backends change them when
+  reading, before the check above sees them;
 - a saved column whose field is no longer in the model: a renamed field looks
   the same as a removed one, and archiving without the column would lose its
   data;
@@ -167,8 +186,11 @@ tables are still archived:
   configuration and can be deactivated.
 
 Saving the policy again in the admin, which builds it from the current fields,
-fixes it, and the admin history records who changed it. A field added to the
-model is only saved once it is selected in the policy.
+fixes it. The admin history records who saved it and what changed in the
+configuration, e.g. `schema.total added: Decimal(14,2)` or
+`schema.amount: Decimal(14,2) -> Decimal(18,4)`: the time of the save, not the
+deploy since which the files have the type of a widened field. A field added to the model
+is only saved once it is selected in the policy.
 
 The archive task fails at the end with an `ArchiveError` that lists the tables
 that were not archived. A celery soft time limit is not the failure of one
