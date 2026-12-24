@@ -32,6 +32,11 @@ API_REQUEST_CONFIG = {
 }
 
 
+# NOTE: The saved columns decide which fields are archived, and only external_code, of a type the archive does not
+# support, is left out in the code
+SAVED_COLUMNS = {'example.apirequest': {'exclude': ['external_code']}}
+
+
 def create_policy(model=ApiRequest, config=None, **kwargs):
     return ArchivePolicy.objects.create(
         content_type=ContentType.objects.get_for_model(model),

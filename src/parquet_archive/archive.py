@@ -1,26 +1,28 @@
-import json
 import logging
+import math
 import tempfile
 import traceback
-from datetime import datetime, timedelta, timezone as dt_timezone
+from datetime import date, datetime, time, timedelta, timezone as dt_timezone
+from decimal import Decimal
 from functools import partial
 from uuid import UUID
 
 import polars as pl
 from celery.exceptions import SoftTimeLimitExceeded
+from polars.exceptions import PolarsError
 
 from django.conf import settings
 from django.core.files import File
-from django.core.serializers.json import DjangoJSONEncoder
 from django.db import models, transaction
 from django.db.models import Func, IntegerField, TextField, Value
 from django.db.models.functions import Cast, Coalesce
 from django.utils import timezone
 
+from parquet_archive.checks import problem_hint
 from parquet_archive.conf import get_storage
 from parquet_archive.models import ArchiveFile, ArchivePolicy
 from parquet_archive.query import FILE_COLUMN, READ_ERRORS, ArchiveFolder
-from parquet_archive.schema import field_of_path, index_value, model_folder, new_parquet_path
+from parquet_archive.schema import compact_type, field_of_path, index_value, model_folder, new_parquet_path
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +37,19 @@ PROGRESS_LOG_INTERVAL = timedelta(minutes=5)
 FILE_TEXT_LIMIT = 64 * 1024 * 1024
 
 TEXT_BYTES = 'archive_text_bytes'
+
+TEXT_PREFIX = 'parquet_archive_text_'
+
+UNCHANGED_TYPES = (pl.String, pl.Boolean, pl.Int64)
+
+# NOTE: Without PanicException (it derives from BaseException): polars turns a signal received while it converts the
+# values into a panic, so catching it would also catch SoftTimeLimitExceeded and KeyboardInterrupt
+POLARS_ERRORS = (TypeError, PolarsError)
+
+DIVERGENCE_CAUSE = (
+    'The database columns may not match the model (e.g. a migration not applied or reverted, or a column changed by '
+    'hand).'
+)
 
 
 class ArchiveError(Exception):
@@ -81,6 +96,107 @@ def get_archive_infos(model_names=None):
     return [policy.get_archive_info() for policy in _policies(model_names).filter(active=True)]
 
 
+def _instant(value):
+    """A date as its midnight and a datetime with time zone in UTC, without it (see ArchiveQuery)."""
+    if type(value) is date:
+        return datetime.combine(value, time.min)
+    if isinstance(value, datetime) and timezone.is_aware(value):
+        return value.astimezone(dt_timezone.utc).replace(tzinfo=None)
+    return value
+
+
+def _number(value):
+    # NOTE: A float is compared by its shortest repr, the one it is read back with (0.1 is the decimal 0.1)
+    return Decimal(repr(value)) if isinstance(value, float) else value
+
+
+def _is_nan(value):
+    return isinstance(value, float) and math.isnan(value) or isinstance(value, Decimal) and value.is_nan()
+
+
+def _same_value(value, written):
+    """Whether polars kept the value, comparing numbers by value (1.10 is 1.1) and datetimes by instant."""
+    if isinstance(value, datetime) or isinstance(written, datetime):
+        return _instant(value) == _instant(written)
+    if _is_nan(value) or _is_nan(written):
+        return _is_nan(value) and _is_nan(written)
+    return _number(value) == _number(written)
+
+
+def _changed_columns(data_frame, columns):
+    """
+    Columns whose values polars changed when building the file, e.g. a decimal
+    with more places than the scale of the type (cut) or a datetime in a date
+    column (without the time), as 'column (type of the value written as type
+    of the column)'. Each column is read back to Python objects one at a time.
+    """
+    changed = []
+    for name, values in columns.items():
+        series = data_frame[name]
+        # NOTE: polars refuses a value of another type in these columns, so it never changes one
+        if series.dtype in UNCHANGED_TYPES:
+            continue
+        for value, written in zip(values, series.to_list()):
+            if not _same_value(value, written):
+                changed.append(f'{name} ({type(value).__name__} written as {series.dtype})')
+                break
+    return changed
+
+
+def _is_non_finite_decimal(value):
+    return isinstance(value, Decimal) and not value.is_finite()
+
+
+def _refuses(name, values, dtype):
+    try:
+        pl.DataFrame({name: values}, schema={name: dtype})
+    except POLARS_ERRORS:
+        return True
+    return False
+
+
+def _data_frame(columns, schema):
+    """
+    DataFrame of the columns with the archive types. When polars refuses a
+    value (e.g. text in an Int64 column), the columns are built again one at
+    a time to name the ones it refuses. A decimal NaN or infinity is refused
+    before, because polars panics on it.
+    """
+    non_finite = [
+        name for name, values in columns.items()
+        if isinstance(schema[name], pl.Decimal) and any(map(_is_non_finite_decimal, values))
+    ]
+    if non_finite:
+        raise ArchiveError(
+            f'The values of {", ".join(non_finite)} have a decimal NaN or infinity, which polars cannot write, and '
+            'their rows were not archived.'
+        )
+    try:
+        return pl.DataFrame(columns, schema=schema)
+    except POLARS_ERRORS as error:
+        cause = type(error).__name__
+    # NOTE: Raised outside the except, because the message of polars has the value, which would go to the logs as the
+    # context of this error
+    refused = [f'{name} ({schema[name]})' for name, values in columns.items() if _refuses(name, values, schema[name])]
+    raise ArchiveError(
+        f'Polars could not write the values of {", ".join(refused)} ({cause}), and their rows were not archived. '
+        f'{DIVERGENCE_CAUSE}'
+    )
+
+
+def _unchanged_data_frame(columns, schema):
+    """DataFrame of the columns, refused when polars changed a value (see _changed_columns)."""
+    data_frame = _data_frame(columns, schema)
+    changed = _changed_columns(data_frame, columns)
+    if changed:
+        # NOTE: The values are not in the message, which goes to the logs
+        raise ArchiveError(
+            f'The values of {", ".join(changed)} would change in the archive file, and their rows were not archived. '
+            f'{DIVERGENCE_CAUSE}'
+        )
+    return data_frame
+
+
 def _write_parquet(storage, folder, data_frame, statistics):
     # NOTE: The file from storage.open('wb') does not follow the write interface polars expects
     # in every storage, while save() is implemented by all of them (on S3 the upload is streamed)
@@ -90,11 +206,9 @@ def _write_parquet(storage, folder, data_frame, statistics):
         return storage.save(new_parquet_path(folder), File(temporary_file))
 
 
-def _to_parquet_value(value, is_json):
+def _to_parquet_value(value):
     if isinstance(value, UUID):
         return str(value)
-    if is_json and value is not None:
-        return json.dumps(value, ensure_ascii=False, cls=DjangoJSONEncoder)
     return value
 
 
@@ -128,6 +242,22 @@ def _text_bytes(info, long_columns):
     return sum(sizes, Value(0))
 
 
+def _values(info, rows, column_names, **expressions):
+    """values() of the rows with the pk, the columns (JSON under TEXT_PREFIX) and the expressions."""
+    # NOTE: JSON is archived as the text of the database: decoding and encoding it again changes numbers (1.00,
+    # 0.1234567890123456789) and the text of a column that is not JSON yet (e.g. the code deployed before the migrate)
+    texts = {
+        f'{TEXT_PREFIX}{column}': Cast(column, TextField())
+        for column in column_names if column in info['json_columns']
+    }
+    fields = [column for column in column_names if column not in info['json_columns']]
+    return rows.values(*dict.fromkeys([info['model']._meta.pk.attname, *fields]), **texts, **expressions)
+
+
+def _file_value(info, row, column):
+    return _to_parquet_value(row[f'{TEXT_PREFIX}{column}' if column in info['json_columns'] else column])
+
+
 def _read_long_columns(info, columns, pks):
     """
     Adds the long columns to the columns the cursor brought, reading them by
@@ -142,18 +272,17 @@ def _read_long_columns(info, columns, pks):
 
     model = info['model']
     pk = model._meta.pk.attname
-    json_columns = set(info['json_columns'])
     rows = {}
     for start in range(0, len(pks), READ_BATCH_SIZE):
         batch = model.objects.filter(info['filter'], pk__in=pks[start:start + READ_BATCH_SIZE])
-        rows.update((row[pk], row) for row in batch.values(*dict.fromkeys([pk, *long_columns])))
+        rows.update((row[pk], row) for row in _values(info, batch, long_columns))
 
     kept = [index for index, row_pk in enumerate(pks) if row_pk in rows]
     if len(kept) < len(pks):
         columns = {column: [values[index] for index in kept] for column, values in columns.items()}
         pks = [pks[index] for index in kept]
     long_values = {
-        column: [_to_parquet_value(rows[row_pk][column], column in json_columns) for row_pk in pks]
+        column: [_file_value(info, rows[row_pk], column) for row_pk in pks]
         for column in long_columns
     }
     return {column: long_values[column] if column in long_values else columns[column] for column in info['schema']}, pks
@@ -164,8 +293,11 @@ def _write_and_delete(storage, folder, info, columns, pks, text_bytes):
     if not pks:
         # NOTE: Every row of the file left the table (or the filter) after the cursor read it
         return 0
-    dates = [value for value in columns[info['index_field']] if value is not None] if info['index_field'] else []
-    data_frame = pl.DataFrame(columns, schema=info['schema'])
+    data_frame = _unchanged_data_frame(columns, info['schema'])
+    # NOTE: The dates of the file and not of the rows, like index_files: a column that is still a date is written as a
+    # datetime at midnight UTC
+    dates = data_frame[info['index_field']] if info['index_field'] else pl.Series([])
+    min_date, max_date = _stats_value(dates.min()), _stats_value(dates.max())
     # NOTE: Writing takes a few times the size of the frame, so the values that are now in it are dropped first
     del columns
     # NOTE: Statistics add about a quarter to the memory of writing a file of long texts, and with one row group per
@@ -177,8 +309,8 @@ def _write_and_delete(storage, folder, info, columns, pks, text_bytes):
         defaults={
             'rows': len(pks),
             'field': info['index_field'] or '',
-            'min_date': index_value(min(dates)) if dates else None,
-            'max_date': index_value(max(dates)) if dates else None,
+            'min_date': min_date,
+            'max_date': max_date,
         },
     )
     # NOTE: Deletes exactly what was just written by the pks (and not by the filter): a failure halfway
@@ -207,6 +339,11 @@ def archive_tables(model_names=None):
 
 
 def _archive_policy(storage, policy):
+    if policy.content_type.model_class() is None:
+        # NOTE: Not an error: the data of a removed model is gone with its table, and the run of every day would fail
+        logger.info('Archive policy %s was skipped: its model is no longer in the project.', policy)
+        return
+
     progress = _Progress(policy)
     ArchivePolicy.objects.filter(pk=policy.pk).update(run_started_at=progress.started_at)
     logger.info('Archive policy %s started.', policy)
@@ -214,30 +351,50 @@ def _archive_policy(storage, policy):
     problems = policy.model_problems()
     if problems:
         raise ArchiveError(
-            f'Archive policy {policy} no longer matches its model, save it again in the admin: {"; ".join(problems)}.'
+            f'Archive policy {policy} cannot run: {"; ".join(problems)}. '
+            f'{" ".join(dict.fromkeys(map(problem_hint, problems)))}'
+        )
+
+    dropped = policy.get_dropped_fields()
+    if dropped:
+        logger.info(
+            'Archive policy %s skips the saved fields that left the model and table: %s.', policy, ', '.join(dropped)
+        )
+
+    saved_types = policy.config['schema']
+    changed_types = [
+        f'{column} {saved_types.get(column, "(new)")} -> {type_name}'
+        for column, type_name in policy.get_column_types().items()
+        if column not in saved_types or type_name != compact_type(saved_types[column])
+    ]
+    if changed_types:
+        # NOTE: The policy keeps the types of its last save and each file the ones it was written with, so this tells
+        # when the archive started to write the types of a deploy
+        logger.info(
+            'Archive policy %s writes columns with types other than the saved ones: %s.',
+            policy,
+            ', '.join(changed_types),
         )
 
     info = policy.get_archive_info()
     model = info['model']
     folder = model_folder(model)
-    column_names = list(info['schema'])
-    json_columns = set(info['json_columns'])
-    long_columns = _long_columns(info)
     pk = model._meta.pk.attname
+    long_columns = _long_columns(info)
     # NOTE: The long columns are read when each file is written, the rest comes from the cursor (what the rows were
     # when it started, like the pks), so what deleting the previous files changes in the rows (e.g. a foreign key to
     # the table itself set to null) is not written
-    short_columns = [column for column in column_names if column not in long_columns]
-    query_fields = short_columns if pk in short_columns else [*short_columns, pk]
+    short_columns = [column for column in info['schema'] if column not in long_columns]
 
     rows = model.objects.filter(
         info['filter']
     ).order_by(*info['ordering'])
 
     columns, pks, text_bytes = {column: [] for column in short_columns}, [], 0
-    for row in rows.values(*query_fields, **{TEXT_BYTES: _text_bytes(info, long_columns)}).iterator(chunk_size=512):
+    values = _values(info, rows, short_columns, **{TEXT_BYTES: _text_bytes(info, long_columns)})
+    for row in values.iterator(chunk_size=READ_BATCH_SIZE):
         for column in short_columns:
-            columns[column].append(_to_parquet_value(row[column], column in json_columns))
+            columns[column].append(_file_value(info, row, column))
         pks.append(row[pk])
         text_bytes += row[TEXT_BYTES]
 

@@ -71,3 +71,11 @@ class Attachment(models.Model):
 class Payment(models.Model):
     paid_on = models.DateField()
     description = models.CharField(max_length=100, blank=True)
+
+
+class Event(models.Model):
+    happened_at = models.DateTimeField(default=timezone.now)
+
+
+class Delivery(Event):
+    address = models.CharField(max_length=100, blank=True)

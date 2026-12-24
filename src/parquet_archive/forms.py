@@ -1,3 +1,6 @@
+import json
+from copy import deepcopy
+
 from django import forms
 from django.conf import settings
 from django.contrib.admin.widgets import FilteredSelectMultiple, get_select2_language
@@ -5,7 +8,9 @@ from django.contrib.contenttypes.models import ContentType
 from django.utils.translation import gettext, gettext_lazy as _
 
 from parquet_archive.models import ArchivePolicy
-from parquet_archive.schema import date_field_paths, field_of_path, polars_type_for_field, relations_blocking_delete
+from parquet_archive.schema import (
+    compact_type, date_field_paths, field_of_path, polars_type_for_field, relations_blocking_delete
+)
 
 CONFIGURATION_FIELDS = ('date_fields', 'keep_for', 'unit', 'rows_per_file', 'ordering', 'columns')
 
@@ -91,6 +96,8 @@ class ArchivePolicyForm(forms.ModelForm):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         model = self._get_selected_model()
+        # NOTE: The config is not a field of the form, so the saved one is kept to record what saving changed in it
+        self.saved_config = deepcopy(self.instance.config) if self.instance.pk else None
 
         if self.instance.pk:
             config = self.instance.config
@@ -235,3 +242,43 @@ class ArchivePolicyForm(forms.ModelForm):
             'schema': self.cleaned_data['schema'],
         }
         return super().save(commit=commit)
+
+    def config_changes(self):
+        """
+        What saving changed in the config, one text per key (e.g.
+        'schema.amount: Decimal(14,2) -> Decimal(18,4)'), for the history of the
+        admin: a save may change the config with no field of the form changed
+        (e.g. the type of a column whose field changed type).
+        """
+        before, after = _flat_config(self.saved_config or {}), _flat_config(self.instance.config)
+        changes = []
+        for key in dict.fromkeys([*after, *before]):
+            if key not in before:
+                changes.append(f'{key} added: {_config_text(after[key])}')
+            elif key not in after:
+                changes.append(f'{key} removed: {_config_text(before[key])}')
+            elif not _same_config_value(key, before[key], after[key]):
+                changes.append(f'{key}: {_config_text(before[key])} -> {_config_text(after[key])}')
+        return changes
+
+
+def _flat_config(config):
+    """Keys of the config with its dicts flattened by a dot, e.g. {'filter.keep_for': 3, 'schema.id': 'Int64'}."""
+    flat = {}
+    for key, value in config.items():
+        if isinstance(value, dict):
+            flat.update({f'{key}.{inner_key}': inner_value for inner_key, inner_value in value.items()})
+        else:
+            flat[key] = value
+    return flat
+
+
+def _same_config_value(key, before, after):
+    # NOTE: A policy created by a migration may have a type with spaces, e.g. 'Decimal(14, 2)'
+    if key.startswith('schema.'):
+        return compact_type(before) == compact_type(after)
+    return before == after
+
+
+def _config_text(value):
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)

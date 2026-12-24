@@ -52,9 +52,16 @@ POLARS_TYPE_BY_FIELD = {
     'JSONField': 'Json',
 }
 
+# NOTE: Every Int64 has exactly one text, and polars refuses an int (read from a column that is still an integer) in
+# a String column, so it never changes in silence
+WIDENING_TYPES = {('Date', 'Datetime'), ('Int64', 'String')}
+
 DATE_FIELD_TYPES = ('DateField', 'DateTimeField')
 
 BLOCKING_ON_DELETE = (models.CASCADE, models.PROTECT, models.RESTRICT)
+if hasattr(models, 'DB_CASCADE'):
+    # NOTE: Django 6.1 cascades in the database, and its on_delete does nothing in the collector
+    BLOCKING_ON_DELETE += (models.DB_CASCADE,)
 
 
 TIMESTAMPED_FILE_REGEX = re.compile(r'^\d{8}T\d{6}_')
@@ -113,6 +120,32 @@ def to_polars_schema(schema):
     polars types. Decimals are saved as 'Decimal(precision,scale)'.
     """
     return {field: _to_polars_type(type_name) for field, type_name in schema.items()}
+
+
+def compact_type(type_name):
+    """Polars type name without spaces: a policy created by a migration may have 'Decimal(14, 2)'."""
+    return type_name.replace(' ', '')
+
+
+def widens(saved, current):
+    """
+    Whether the current type of a column keeps every value of its saved type,
+    so the archive follows it without a new save: the same type, a decimal
+    with no fewer integer digits nor places, a date as a datetime (its
+    midnight) or an integer as text. Any other change (e.g. a decimal with
+    fewer places, Datetime -> Date, Float64 -> Int64, into or out of Json)
+    could cut the values, even before the write guard sees them: Django's
+    converters of SQLite and Oracle change them when reading.
+    """
+    saved, current = compact_type(saved), compact_type(current)
+    saved_decimal, current_decimal = DECIMAL_TYPE_REGEX.match(saved), DECIMAL_TYPE_REGEX.match(current)
+    if saved_decimal and current_decimal:
+        saved_scale, current_scale = int(saved_decimal['scale']), int(current_decimal['scale'])
+        return (
+            current_scale >= saved_scale
+            and int(current_decimal['precision']) - current_scale >= int(saved_decimal['precision']) - saved_scale
+        )
+    return saved == current or (saved, current) in WIDENING_TYPES
 
 
 def _to_polars_type(type_name):
@@ -181,10 +214,26 @@ def field_of_path(model, path):
     return field
 
 
+def repeats_rows(model, path):
+    """Whether a lookup path of the model goes through a relation with many rows, whose join repeats its rows."""
+    opts = model._meta
+    for name in path.split(LOOKUP_SEP):
+        try:
+            field = opts.pk if name == 'pk' else opts.get_field(name)
+        except FieldDoesNotExist:
+            return False
+        if field.related_model is None:
+            return False
+        if field.one_to_many or field.many_to_many:
+            return True
+        opts = field.related_model._meta
+    return False
+
+
 def relations_blocking_delete(model):
     """
     Relations that make it unsafe to delete the model's rows after archiving them:
-    - FKs from other models with CASCADE: would delete rows that are not archived;
+    - FKs from other models with CASCADE or DB_CASCADE: would delete rows that are not archived;
     - FKs with PROTECT/RESTRICT: the delete would fail after the parquet files were written;
     - ManyToMany and GenericRelation: the related rows would be deleted along with them.
     """

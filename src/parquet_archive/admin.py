@@ -26,10 +26,10 @@ from django.utils.formats import date_format, localize
 from django.utils.html import format_html
 from django.utils.http import urlencode
 from django.utils.text import capfirst
-from django.utils.translation import gettext as _, gettext_lazy, ngettext
+from django.utils.translation import gettext as _, gettext_lazy, ngettext, override as translation_override
 
 from parquet_archive.conf import get_max_files
-from parquet_archive.forms import ArchivePolicyForm
+from parquet_archive.forms import CONFIGURATION_FIELDS, ArchivePolicyForm
 from parquet_archive.models import ArchiveFile, ArchivePolicy
 from parquet_archive.query import (
     CONVERSION_ERRORS, EXTRA_COLUMNS, RAW_VALUES, READ_ERRORS, ArchiveFolder, ArchiveQuery, IndexedQuery,
@@ -592,6 +592,29 @@ class ArchivePolicyAdmin(admin.ModelAdmin):
     def get_readonly_fields(self, request, obj=None):
         # NOTE: Changing the model of an existing policy would leave the schema inconsistent
         return self.readonly_fields + (('content_type',) if obj else ())
+
+    def construct_change_message(self, request, form, formsets, add=False):
+        if add:
+            return super().construct_change_message(request, form, formsets, add)
+        # NOTE: The configuration fields only build the config, so the history records what changed in it instead,
+        # including the types of the columns, which no field shows. Like the admin, it is recorded in English.
+        with translation_override(None):
+            fields = [str(form.fields[name].label) for name in form.changed_data if name not in CONFIGURATION_FIELDS]
+        changes = [*fields, *form.config_changes()]
+        return [{'changed': {'fields': changes}}] if changes else []
+
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        # NOTE: A warning and not an error of the form: most of the problems (e.g. a field outside the saved columns)
+        # are fixed in PARQUET_ARCHIVE_COLUMNS, and otherwise only the log of the task would tell
+        problems = obj.model_problems() if obj.active and obj.content_type.model_class() else []
+        if problems:
+            self.message_user(
+                request,
+                _('The policy is active, but the archive does not run it: %(problems)s.')
+                % {'problems': '; '.join(problems)},
+                messages.WARNING,
+            )
 
     @admin.display(description=gettext_lazy('Keep for'))
     def get_keep_for(self, obj):

@@ -3,19 +3,23 @@ import json
 import posixpath
 from datetime import date, datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal
+from unittest import skipIf, skipUnless
 from unittest.mock import patch
-from uuid import UUID
+from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 import polars as pl
 from celery.exceptions import SoftTimeLimitExceeded
+from polars.exceptions import PanicException
 
 from dateutil.relativedelta import relativedelta
 from freezegun import freeze_time
+from parameterized import parameterized
 
 from django.contrib.contenttypes.models import ContentType
 from django.core.files.base import ContentFile
 from django.db import connection
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
@@ -26,8 +30,8 @@ from parquet_archive.models import ArchiveFile, ArchivePolicy
 from parquet_archive.query import ArchiveFolder
 from parquet_archive.schema import TIMESTAMPED_FILE_REGEX
 from parquet_archive.tasks import archive_tables_task, index_files_task
-from tests.base import API_REQUEST_CONFIG, ArchiveStorageMixin, create_policy
-from tests.example.models import ApiRequest, Customer, Payment
+from tests.base import API_REQUEST_CONFIG, SAVED_COLUMNS, ArchiveStorageMixin, create_policy
+from tests.example.models import ApiRequest, Attachment, Customer, Delivery, Event, Order, Payment, Tag
 
 
 class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
@@ -56,36 +60,120 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         return files, pl.concat(frames)
 
     def test_policy_that_fails_does_not_stop_the_others(self):
-        gone = ContentType.objects.create(app_label='example', model='gone')
-        ArchivePolicy.objects.create(content_type=gone, config=API_REQUEST_CONFIG)
+        create_policy(Payment, config={
+            'rows_per_file': 10,
+            'filter': {'fields': ['gone_on'], 'keep_for': 1, 'unit': 'days'},
+            'ordering': ['-paid_on'],
+            'schema': {'id': 'Int64', 'paid_on': 'Date', 'description': 'String'},
+        })
 
         with self.assertLogs('parquet_archive.archive', level='ERROR') as logs, \
                 self.assertRaises(ArchiveError) as raised:
             archive_tables()
 
         self.assertEqual(list(ApiRequest.objects.all()), [self.recent])
-        self.assertEqual(str(raised.exception), 'Archive policies that failed: example.gone.')
-        self.assertIn('Archive policy example.gone could not be archived.', logs.output[0])
+        self.assertEqual(str(raised.exception), 'Archive policies that failed: example.payment.')
+        self.assertIn('Archive policy example.payment could not be archived.', logs.output[0])
 
-    def test_type_changed_in_the_model_stops_the_table_until_the_policy_is_saved(self):
+    def test_policy_whose_model_was_removed_is_skipped(self):
+        gone = ContentType.objects.create(app_label='example', model='gone')
+        ArchivePolicy.objects.create(content_type=gone, config=API_REQUEST_CONFIG)
+
+        with self.assertLogs('parquet_archive.archive', level='INFO') as logs:
+            archive_tables()
+
+        self.assertEqual(list(ApiRequest.objects.all()), [self.recent])
+        self.assertEqual([line for line in logs.output if 'example.gone' in line], [
+            'INFO:parquet_archive.archive:Archive policy example.gone was skipped: its model is no longer in the '
+            'project.'
+        ])
+
+    def test_type_changed_in_the_model_is_archived_with_the_current_type(self):
+        ApiRequest.objects.filter(pk=self.old_requests[0].pk).update(amount=Decimal('123456.78'))
         policy = ArchivePolicy.objects.get()
         policy.config['schema']['amount'] = 'Decimal(4,1)'
         policy.save()
 
-        with self.assertLogs('parquet_archive.archive', level='ERROR') as logs, self.assertRaises(ArchiveError):
+        with self.assertLogs('parquet_archive.archive', level='INFO') as logs:
             archive_tables()
 
         policy.refresh_from_db()
-        self.assertEqual(ApiRequest.objects.count(), 4)
+        _, data_frame = self._read_parquets()
+        self.assertEqual(list(ApiRequest.objects.all()), [self.recent])
         self.assertEqual(policy.config['schema']['amount'], 'Decimal(4,1)')
-        self.assertIn('amount is saved as Decimal(4,1) but the field is now Decimal(14,2)', logs.output[0])
+        self.assertEqual(data_frame.schema['amount'], pl.Decimal(precision=14, scale=2))
+        self.assertIn(Decimal('123456.78'), data_frame['amount'].to_list())
+        self.assertIn(
+            'INFO:parquet_archive.archive:Archive policy example.apirequest writes columns with types other than the '
+            'saved ones: amount Decimal(4,1) -> Decimal(14,2).',
+            logs.output
+        )
+
+    @parameterized.expand([
+        ('amount', 'Decimal(18,4)', '1.2345', 'Decimal(14,2)'),
+        ('reference_date', 'Datetime', '2024-01-01 10:30:00', 'Date'),
+    ])
+    @skipIf(connection.vendor == 'postgresql', 'PostgreSQL leaves the narrowing to the write guard')
+    def test_type_narrowed_in_the_model_stops_the_table_until_the_policy_is_saved(
+        self, column, saved_type, database_value, current_type
+    ):
+        policy = ArchivePolicy.objects.get()
+        policy.config['schema'][column] = saved_type
+        policy.save()
+        # NOTE: A code rollback that keeps the migration, so the database still has the values of the saved type
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f'UPDATE example_apirequest SET {column} = %s WHERE id = %s',
+                [database_value, self.old_requests[0].pk.hex],
+            )
+
+        with self.assertLogs('parquet_archive.archive', level='ERROR') as logs, self.assertRaises(ArchiveError):
+            archive_tables()
+
+        self.assertEqual(ApiRequest.objects.count(), 4)
+        self.assertIn(
+            f'{column} is saved as {saved_type} but the field is now {current_type}, which could cut the values',
+            logs.output[0]
+        )
+
+    @parameterized.expand([
+        ('amount', 'Decimal(18,4)', 'numeric(18,4)', '1.2345'),
+        ('reference_date', 'Datetime', 'timestamp with time zone', '2024-01-01 10:30:00+00'),
+    ])
+    @skipUnless(connection.vendor == 'postgresql', 'only PostgreSQL reads the values as the database has them')
+    def test_type_narrowed_in_the_model_is_stopped_by_the_write_guard_on_postgresql(
+        self, column, saved_type, database_type, database_value
+    ):
+        policy = ArchivePolicy.objects.get()
+        policy.config['schema'][column] = saved_type
+        policy.save()
+        # NOTE: A code rollback that keeps the migration, so the database still has the values of the saved type
+        with connection.cursor() as cursor:
+            cursor.execute('SET CONSTRAINTS ALL IMMEDIATE')
+            cursor.execute(f'ALTER TABLE example_apirequest ALTER COLUMN {column} TYPE {database_type}')
+            cursor.execute(
+                f'UPDATE example_apirequest SET {column} = %s WHERE id = %s', [database_value, self.old_requests[0].pk]
+            )
+
+        with self.assertLogs('parquet_archive.archive', level='ERROR') as logs, self.assertRaises(ArchiveError):
+            archive_tables()
+
+        self.assertEqual(ApiRequest.objects.count(), 4)
+        self.assertIn(f'The values of {column}', logs.output[0])
+
+    def test_policy_saved_with_the_current_types_logs_nothing(self):
+        with self.assertLogs('parquet_archive.archive', level='INFO') as logs:
+            archive_tables()
+
+        self.assertEqual(list(ApiRequest.objects.all()), [self.recent])
+        self.assertFalse([line for line in logs.output if 'started' not in line and 'finished' not in line])
 
     def test_soft_time_limit_stops_the_run_before_the_next_tables(self):
         create_policy(Payment, config={
             'rows_per_file': 1,
             'filter': {'fields': ['paid_on'], 'keep_for': 1, 'unit': 'days'},
             'ordering': ['-paid_on'],
-            'schema': {'id': 'Int64', 'paid_on': 'Date'},
+            'schema': {'id': 'Int64', 'paid_on': 'Date', 'description': 'String'},
         })
         Payment.objects.create(paid_on=date(2020, 1, 1))
 
@@ -95,9 +183,107 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
 
         self.assertEqual((ApiRequest.objects.count(), Payment.objects.count()), (4, 1))
 
-    def test_policy_whose_filter_field_left_the_model_is_not_archived(self):
+    def test_values_that_the_archive_types_would_change_are_not_archived(self):
+        ApiRequest.objects.filter(pk=self.old_requests[0].pk).update(amount=Decimal('10.55'))
+        # NOTE: The field types of the model, while the database columns are still the old ones
+        types = {**ArchivePolicy.objects.get().get_column_types(), 'amount': 'Decimal(14,1)', 'requested_at': 'Date'}
+
+        with patch.object(ArchivePolicy, 'get_column_types', return_value=types), \
+                self.assertLogs('parquet_archive.archive', level='ERROR') as logs, self.assertRaises(ArchiveError):
+            archive_tables()
+
+        self.assertEqual(ApiRequest.objects.count(), 4)
+        self.assertEqual(ArchiveFolder(ApiRequest).paths(), [])
+        self.assertIn(
+            'The values of requested_at (datetime written as Date), amount (Decimal written as Decimal(precision=14, '
+            'scale=1)) would change in the archive file',
+            logs.output[0]
+        )
+
+    def test_values_that_polars_refuses_are_not_archived_nor_logged(self):
+        ApiRequest.objects.filter(pk=self.old_requests[0].pk).update(status_code=987654321)
+        # NOTE: The field is now text, while the database column is still an integer
+        types = {**ArchivePolicy.objects.get().get_column_types(), 'status_code': 'String'}
+
+        with patch.object(ArchivePolicy, 'get_column_types', return_value=types), \
+                self.assertLogs('parquet_archive.archive', level='ERROR') as logs, \
+                self.assertRaises(ArchiveError) as raised:
+            archive_tables()
+
+        self.assertEqual(ApiRequest.objects.count(), 4)
+        self.assertEqual(ArchiveFolder(ApiRequest).paths(), [])
+        self.assertIn('Polars could not write the values of status_code (String) (TypeError)', logs.output[0])
+        self.assertNotIn('987654321', logs.output[0])
+        self.assertIsNone(raised.exception.__cause__.__context__)
+
+    def test_decimal_nan_stops_only_its_policy(self):
+        create_policy(Payment, config={
+            'rows_per_file': 10,
+            'filter': {'fields': ['paid_on'], 'keep_for': 1, 'unit': 'days'},
+            'ordering': ['-paid_on'],
+            'schema': {'id': 'Int64', 'paid_on': 'Date', 'description': 'String'},
+        })
+        Payment.objects.create(paid_on=date(2020, 1, 1))
+        to_parquet_value = archive._to_parquet_value
+
+        def nan_amount(value):
+            return Decimal('NaN') if isinstance(value, Decimal) else to_parquet_value(value)
+
+        with patch.object(archive, '_to_parquet_value', nan_amount), \
+                self.assertLogs('parquet_archive.archive', level='ERROR') as logs, self.assertRaises(ArchiveError):
+            archive_tables()
+
+        self.assertEqual((ApiRequest.objects.count(), Payment.objects.count()), (4, 0))
+        self.assertIn('The values of amount have a decimal NaN or infinity', logs.output[0])
+
+    def test_panic_of_polars_stops_the_run(self):
+        # NOTE: polars turns a signal (e.g. the soft time limit) received while it converts the values into a panic
+        create_policy(Payment, config={
+            'rows_per_file': 10,
+            'filter': {'fields': ['paid_on'], 'keep_for': 1, 'unit': 'days'},
+            'ordering': ['-paid_on'],
+            'schema': {'id': 'Int64', 'paid_on': 'Date', 'description': 'String'},
+        })
+        Payment.objects.create(paid_on=date(2020, 1, 1))
+
+        with patch.object(archive.pl, 'DataFrame', side_effect=PanicException('interrupted')), \
+                self.assertRaises(PanicException):
+            archive_tables()
+
+        self.assertEqual((ApiRequest.objects.count(), Payment.objects.count()), (4, 1))
+
+    def test_values_that_fit_a_narrower_type_are_archived(self):
+        types = {**ArchivePolicy.objects.get().get_column_types(), 'amount': 'Decimal(14,1)'}
+
+        with patch.object(ArchivePolicy, 'get_column_types', return_value=types):
+            archive_tables()
+
+        self.assertEqual(list(ApiRequest.objects.all()), [self.recent])
+
+    def test_dates_of_the_index_are_the_ones_written_in_the_file(self):
+        file_value = archive._file_value
+
+        def date_of_a_column_not_migrated(info, row, column):
+            value = file_value(info, row, column)
+            return value.date() if column == 'requested_at' else value
+
+        with patch('parquet_archive.archive._file_value', side_effect=date_of_a_column_not_migrated):
+            archive_tables()
+
+        dates = list(ArchiveFile.objects.order_by('path').values_list('path', 'min_date', 'max_date'))
+        ArchiveFile.objects.all().delete()
+        index_files()
+        self.assertEqual(
+            list(ArchiveFile.objects.order_by('path').values_list('path', 'min_date', 'max_date')), dates
+        )
+
+    @parameterized.expand([
+        ('one_of_the_fields', ['requested_at', 'gone_at']),
+        ('the_only_field', ['gone_at']),
+    ])
+    def test_policy_whose_filter_field_left_the_model_is_not_archived(self, _, fields):
         policy = ArchivePolicy.objects.get()
-        policy.config['filter']['fields'] = ['requested_at', 'gone_at']
+        policy.config['filter']['fields'] = fields
         policy.save()
 
         with self.assertLogs('parquet_archive.archive', level='ERROR') as logs, self.assertRaises(ArchiveError):
@@ -118,6 +304,7 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         self.assertEqual(data_frame['customer_id'].to_list(), [self.customer.id] * 3)
         self.assertEqual(list(ApiRequest.objects.values_list('id', flat=True)), [self.recent.id])
 
+    @override_settings(PARQUET_ARCHIVE_COLUMNS=SAVED_COLUMNS)
     def test_writes_json_as_text_and_duration(self):
         ArchivePolicy.objects.update(config={
             **API_REQUEST_CONFIG,
@@ -218,9 +405,11 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
 
     def test_deletes_by_primary_key_even_without_it_in_the_columns(self):
         schema = {field: type_name for field, type_name in API_REQUEST_CONFIG['schema'].items() if field != 'id'}
-        ArchivePolicy.objects.update(config={**API_REQUEST_CONFIG, 'schema': schema})
+        ArchivePolicy.objects.update(config={**API_REQUEST_CONFIG, 'schema': {'pk': 'String', **schema}})
+        spec = {'exclude': ['headers', 'duration', 'external_code']}
 
-        archive_tables()
+        with self.settings(PARQUET_ARCHIVE_COLUMNS={'example.apirequest': spec}):
+            archive_tables()
 
         _, data_frame = self._read_parquets()
         self.assertNotIn('id', data_frame.columns)
@@ -239,6 +428,7 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         self.assertEqual(sorted(data_frame['id'].to_list()), sorted(str(request.id) for request in self.old_requests))
         self.assertEqual(data_frame['body'].str.len_chars().max(), 100)
 
+    @override_settings(PARQUET_ARCHIVE_COLUMNS={'example.apirequest': {'exclude': ['duration', 'external_code']}})
     def test_counts_the_json_text_in_the_limit(self):
         ArchivePolicy.objects.update(config={
             **API_REQUEST_CONFIG, 'rows_per_file': 3000, 'schema': {**API_REQUEST_CONFIG['schema'], 'headers': 'Json'},
@@ -269,6 +459,9 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         self.assertEqual(data_frame['id'].to_list(), [str(request.id) for request in reversed(requests)])
         self.assertEqual(data_frame['body'].to_list(), ['body 3', 'body 2', 'body 1'])
 
+    @override_settings(
+        PARQUET_ARCHIVE_COLUMNS={'example.apirequest': {'exclude': ['headers', 'duration', 'external_code']}}
+    )
     def test_writes_null_in_a_long_column_without_a_value(self):
         schema = {**API_REQUEST_CONFIG['schema'], 'headers__missing': 'Json'}
         ArchivePolicy.objects.update(config={**API_REQUEST_CONFIG, 'rows_per_file': 3000, 'schema': schema})
@@ -334,6 +527,7 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
 
         self.assertEqual(statistics, [False, True])
 
+    @override_settings(PARQUET_ARCHIVE_COLUMNS={'example.apirequest': {'exclude': ['duration', 'external_code']}})
     def test_long_columns_are_the_text_and_json_fields_even_through_a_relation(self):
         schema = {**API_REQUEST_CONFIG['schema'], 'headers': 'Json', 'customer__name': 'String'}
         ArchivePolicy.objects.update(config={**API_REQUEST_CONFIG, 'schema': schema})
@@ -342,6 +536,9 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
 
         self.assertEqual(archive._long_columns(info), ['body', 'headers'])
 
+    @override_settings(
+        PARQUET_ARCHIVE_COLUMNS={'example.apirequest': {'exclude': ['body', 'headers', 'duration', 'external_code']}}
+    )
     def test_archives_the_table_without_long_columns(self):
         schema = {column: type_name for column, type_name in API_REQUEST_CONFIG['schema'].items() if column != 'body'}
         ArchivePolicy.objects.update(config={**API_REQUEST_CONFIG, 'rows_per_file': 3000, 'schema': schema})
@@ -457,6 +654,133 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         self.assertEqual(archive_tables_task.name, 'parquet_archive.archive_tables')
 
 
+class RelationsBlockingDeleteTest(ArchiveStorageMixin, TestCase):
+
+    def _policy(self, model, date_field, schema):
+        create_policy(model, config={
+            'rows_per_file': 10,
+            'filter': {'fields': [date_field], 'keep_for': 3, 'unit': 'months'},
+            'ordering': [date_field],
+            'schema': schema,
+        })
+
+    def test_cascade_and_many_to_many_stop_the_table(self):
+        self._policy(Order, 'created_at', {'id': 'Int64', 'created_at': 'Datetime'})
+        tag = Tag.objects.create(name='urgent')
+        order = Order.objects.create(created_at=timezone.now() - relativedelta(months=6))
+        order.tags.add(tag)
+        Attachment.objects.create(order=order)
+
+        with self.assertLogs('parquet_archive.archive', level='ERROR') as logs, self.assertRaises(ArchiveError):
+            archive_tables()
+
+        counts = (Order.objects.count(), Attachment.objects.count(), Order.tags.through.objects.count())
+        self.assertEqual(counts, (1, 1, 1))
+        self.assertEqual(ArchiveFolder(Order).paths(), [])
+        self.assertIn('example.Attachment.order (CASCADE)', logs.output[0])
+        self.assertIn('example.Tag (relation tags)', logs.output[0])
+
+    def test_child_of_multi_table_inheritance_stops_the_parent_table(self):
+        self._policy(Event, 'happened_at', {'id': 'Int64', 'happened_at': 'Datetime'})
+        Delivery.objects.create(happened_at=timezone.now() - relativedelta(months=6), address='Rua A')
+
+        with self.assertLogs('parquet_archive.archive', level='ERROR'), self.assertRaises(ArchiveError) as raised:
+            archive_tables()
+
+        self.assertEqual((Event.objects.count(), Delivery.objects.count()), (1, 1))
+        self.assertEqual(ArchiveFolder(Event).paths(), [])
+        error = str(raised.exception.__cause__)
+        self.assertIn('example.Delivery.event_ptr (CASCADE)', error)
+        self.assertIn('on_delete', error)
+        self.assertNotIn('again in the admin', error)
+
+    def test_model_without_relations_is_archived(self):
+        self._policy(Payment, 'paid_on', {'id': 'Int64', 'paid_on': 'Date', 'description': 'String'})
+        Payment.objects.create(paid_on=date(2020, 1, 1))
+
+        archive_tables()
+
+        self.assertEqual(Payment.objects.count(), 0)
+        self.assertEqual(len(ArchiveFolder(Payment).paths()), 1)
+
+
+SAO_PAULO = ZoneInfo('America/Sao_Paulo')
+
+
+class ChangedColumnsTest(SimpleTestCase):
+
+    def _changed_columns(self, values, dtype):
+        return archive._changed_columns(pl.DataFrame({'a': values}, schema={'a': dtype}), {'a': values})
+
+    @parameterized.expand([
+        ('aware_datetime', [datetime(2024, 1, 2, 10, 30, tzinfo=dt_timezone.utc)], pl.Datetime),
+        ('datetime_in_another_time_zone', [datetime(2024, 1, 2, 10, 30, tzinfo=SAO_PAULO)], pl.Datetime),
+        ('naive_datetime', [datetime(2024, 1, 2, 10, 30)], pl.Datetime),
+        ('date_as_datetime', [date(2024, 1, 2)], pl.Datetime),
+        ('midnight_as_date', [datetime(2024, 1, 2), datetime(2024, 1, 3, tzinfo=dt_timezone.utc)], pl.Date),
+        ('nan', [float('nan'), 1.5, None], pl.Float64),
+        ('only_nulls', [None, None], pl.Decimal(14, 2)),
+        ('json_text', ['{"sent_at": "2024-01-02"}'], pl.String),
+        ('uuid_text', [str(uuid4())], pl.String),
+        ('duration', [timedelta(days=1, microseconds=3), None], pl.Duration(time_unit='us')),
+        ('boolean', [True, False, None], pl.Boolean),
+        ('integer_as_float', [3, 2 ** 53], pl.Float64),
+        ('decimal_with_trailing_zeros', [Decimal('1.10'), Decimal('1.1'), Decimal('1')], pl.Decimal(14, 2)),
+        ('decimal_at_the_limit', [Decimal('99.99'), Decimal('-99.99')], pl.Decimal(4, 2)),
+        ('wider_decimal', [Decimal('1.23')], pl.Decimal(18, 4)),
+        ('decimal_as_float', [Decimal('0.1'), Decimal('1.5')], pl.Float64),
+        ('float_as_decimal', [0.1], pl.Decimal(14, 2)),
+        ('decimal_nan_as_float', [Decimal('NaN'), Decimal('1.5')], pl.Float64),
+    ])
+    def test_values_kept(self, _, values, dtype):
+        self.assertEqual(self._changed_columns(values, dtype), [])
+
+    @parameterized.expand([
+        ('more_decimal_places', [Decimal('1.20'), Decimal('1.205')], pl.Decimal(14, 2)),
+        ('datetime_as_date', [datetime(2024, 1, 2, 10, 30)], pl.Date),
+        ('midnight_of_another_time_zone_as_date', [datetime(2024, 1, 2, tzinfo=SAO_PAULO)], pl.Date),
+        ('integer_beyond_the_float_digits', [2 ** 53 + 1], pl.Float64),
+        ('decimal_beyond_the_float_digits', [Decimal('0.12345678901234567890')], pl.Float64),
+        ('rounded_float', [1.239], pl.Decimal(14, 2)),
+        ('integer_as_duration', [5], pl.Duration(time_unit='us')),
+    ])
+    def test_values_changed(self, _, values, dtype):
+        self.assertEqual(len(self._changed_columns(values, dtype)), 1)
+
+    @parameterized.expand([
+        ('text_as_integer', ['123'], pl.Int64),
+        ('decimal_as_integer', [Decimal('5')], pl.Int64),
+        ('float_as_integer', [5.0], pl.Int64),
+        ('integer_beyond_int64', [2 ** 63], pl.Int64),
+        ('integer_as_text', [5], pl.String),
+        ('float_as_text', [1.5], pl.String),
+        ('decimal_as_text', [Decimal('1')], pl.String),
+        ('date_as_text', [date(2024, 1, 2)], pl.String),
+        ('datetime_as_text', [datetime(2024, 1, 2, 10, 30)], pl.String),
+        ('duration_as_text', [timedelta(days=1)], pl.String),
+        ('dict_as_text', [{'a': 1}], pl.String),
+        ('boolean_as_text', [True], pl.String),
+        ('text_as_boolean', ['t'], pl.Boolean),
+        ('integer_as_boolean', [1], pl.Boolean),
+        ('float_as_boolean', [0.0], pl.Boolean),
+        ('decimal_as_boolean', [Decimal('1')], pl.Boolean),
+    ])
+    def test_polars_refuses_a_value_of_another_type_in_the_columns_not_compared(self, _, values, dtype):
+        self.assertIn(dtype, archive.UNCHANGED_TYPES)
+        with self.assertRaises(TypeError):
+            pl.DataFrame({'a': values}, schema={'a': dtype})
+
+    def test_changed_column_with_the_types(self):
+        columns = {'a': [Decimal('1.234')], 'b': ['x'], 'c': [datetime(2024, 1, 2, 10, 30)]}
+        data_frame = pl.DataFrame(columns, schema={'a': pl.Decimal(14, 2), 'b': pl.String, 'c': pl.Date})
+
+        changed = archive._changed_columns(data_frame, columns)
+
+        self.assertEqual(
+            changed, ['a (Decimal written as Decimal(precision=14, scale=2))', 'c (datetime written as Date)']
+        )
+
+
 class IndexFilesTest(ArchiveStorageMixin, TestCase):
 
     def setUp(self):
@@ -557,7 +881,7 @@ class IndexFilesTest(ArchiveStorageMixin, TestCase):
             'rows_per_file': 1,
             'filter': {'fields': ['paid_on'], 'keep_for': 1, 'unit': 'days'},
             'ordering': ['-paid_on'],
-            'schema': {'id': 'Int64', 'paid_on': 'Date'},
+            'schema': {'id': 'Int64', 'paid_on': 'Date', 'description': 'String'},
         })
         index_policy_files = archive._index_policy_files
 
@@ -579,7 +903,7 @@ class IndexFilesTest(ArchiveStorageMixin, TestCase):
             'rows_per_file': 1,
             'filter': {'fields': ['paid_on'], 'keep_for': 1, 'unit': 'days'},
             'ordering': ['-paid_on'],
-            'schema': {'id': 'Int64', 'paid_on': 'Date'},
+            'schema': {'id': 'Int64', 'paid_on': 'Date', 'description': 'String'},
         })
 
         with patch.object(ArchiveFolder, 'paths', side_effect=SoftTimeLimitExceeded), \

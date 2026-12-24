@@ -13,7 +13,7 @@ from dateutil.relativedelta import relativedelta
 from parameterized import parameterized
 
 from django.core.files.base import ContentFile
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
 from parquet_archive.archive import archive_tables, index_files
@@ -24,7 +24,7 @@ from parquet_archive.query import (
     _s3_storage_options, file_groups, period_bounds
 )
 from parquet_archive.schema import start_of_day
-from tests.base import API_REQUEST_CONFIG, ArchivedRequestsMixin, ArchiveStorageMixin, create_policy
+from tests.base import API_REQUEST_CONFIG, SAVED_COLUMNS, ArchivedRequestsMixin, ArchiveStorageMixin, create_policy
 from tests.example.models import ApiRequest, Customer
 
 
@@ -143,6 +143,7 @@ class ArchiveQueryTest(ArchivedRequestsMixin, TestCase):
         self.assertEqual(list(query), [])
 
 
+@override_settings(PARQUET_ARCHIVE_COLUMNS=SAVED_COLUMNS)
 class JsonDurationQueryTest(ArchiveStorageMixin, TestCase):
 
     def setUp(self):
