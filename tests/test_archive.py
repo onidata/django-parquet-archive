@@ -31,7 +31,7 @@ from parquet_archive.query import ArchiveFolder
 from parquet_archive.schema import TIMESTAMPED_FILE_REGEX
 from parquet_archive.tasks import archive_tables_task, index_files_task
 from tests.base import API_REQUEST_CONFIG, SAVED_COLUMNS, ArchiveStorageMixin, create_policy
-from tests.example.models import ApiRequest, Customer, Payment
+from tests.example.models import ApiRequest, Attachment, Customer, Delivery, Event, Order, Payment, Tag
 
 
 class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
@@ -652,6 +652,56 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
 
         self.assertEqual(ApiRequest.objects.count(), 1)
         self.assertEqual(archive_tables_task.name, 'parquet_archive.archive_tables')
+
+
+class RelationsBlockingDeleteTest(ArchiveStorageMixin, TestCase):
+
+    def _policy(self, model, date_field, schema):
+        create_policy(model, config={
+            'rows_per_file': 10,
+            'filter': {'fields': [date_field], 'keep_for': 3, 'unit': 'months'},
+            'ordering': [date_field],
+            'schema': schema,
+        })
+
+    def test_cascade_and_many_to_many_stop_the_table(self):
+        self._policy(Order, 'created_at', {'id': 'Int64', 'created_at': 'Datetime'})
+        tag = Tag.objects.create(name='urgent')
+        order = Order.objects.create(created_at=timezone.now() - relativedelta(months=6))
+        order.tags.add(tag)
+        Attachment.objects.create(order=order)
+
+        with self.assertLogs('parquet_archive.archive', level='ERROR') as logs, self.assertRaises(ArchiveError):
+            archive_tables()
+
+        counts = (Order.objects.count(), Attachment.objects.count(), Order.tags.through.objects.count())
+        self.assertEqual(counts, (1, 1, 1))
+        self.assertEqual(ArchiveFolder(Order).paths(), [])
+        self.assertIn('example.Attachment.order (CASCADE)', logs.output[0])
+        self.assertIn('example.Tag (relation tags)', logs.output[0])
+
+    def test_child_of_multi_table_inheritance_stops_the_parent_table(self):
+        self._policy(Event, 'happened_at', {'id': 'Int64', 'happened_at': 'Datetime'})
+        Delivery.objects.create(happened_at=timezone.now() - relativedelta(months=6), address='Rua A')
+
+        with self.assertLogs('parquet_archive.archive', level='ERROR'), self.assertRaises(ArchiveError) as raised:
+            archive_tables()
+
+        self.assertEqual((Event.objects.count(), Delivery.objects.count()), (1, 1))
+        self.assertEqual(ArchiveFolder(Event).paths(), [])
+        error = str(raised.exception.__cause__)
+        self.assertIn('example.Delivery.event_ptr (CASCADE)', error)
+        self.assertIn('on_delete', error)
+        self.assertNotIn('again in the admin', error)
+
+    def test_model_without_relations_is_archived(self):
+        self._policy(Payment, 'paid_on', {'id': 'Int64', 'paid_on': 'Date', 'description': 'String'})
+        Payment.objects.create(paid_on=date(2020, 1, 1))
+
+        archive_tables()
+
+        self.assertEqual(Payment.objects.count(), 0)
+        self.assertEqual(len(ArchiveFolder(Payment).paths()), 1)
 
 
 SAO_PAULO = ZoneInfo('America/Sao_Paulo')

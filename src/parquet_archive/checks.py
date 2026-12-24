@@ -12,10 +12,22 @@ REMOVED_MODEL_HINT = (
     'When the model was renamed, keep the policy: the migrate that renames it also renames its content type, which '
     'the policy follows. When it was removed, deactivate or delete the policy.'
 )
+RELATIONS_HINT = (
+    'Saving the archive policy again does not fix it: archive the model that holds the related rows instead (e.g. the '
+    'child of a multi-table inheritance) or deactivate the policy. Changing the relation to on_delete=SET_NULL does '
+    'not fix it either: the related rows would lose the link to the archived rows, with no record of it.'
+)
 WILDCARD_IGNORED_COLUMNS = (
     'ignore_db_columns in PARQUET_ARCHIVE_COLUMNS["*"] would delete the values of those columns in every archived '
     'table without archiving them, declare it in the column spec of each model'
 )
+
+
+def problem_hint(problem):
+    """What fixes a problem of ArchivePolicy.model_problems."""
+    from parquet_archive.models import BLOCKING_RELATIONS
+
+    return RELATIONS_HINT if problem.startswith(BLOCKING_RELATIONS) else HINT
 
 
 @register(Tags.database)
@@ -58,7 +70,10 @@ def check_archive_policies(app_configs=None, databases=None, **kwargs):
             except Exception as error:
                 problems = [f'its configuration could not be read ({type(error).__name__}: {error})']
             warnings += [
-                Warning(f'The archive policy cannot run: {problem}.', hint=HINT, obj=policy, id='parquet_archive.W001')
+                Warning(
+                    f'The archive policy cannot run: {problem}.', hint=problem_hint(problem), obj=policy,
+                    id='parquet_archive.W001',
+                )
                 for problem in problems
             ]
     return warnings

@@ -16,10 +16,13 @@ from django.utils.translation import gettext_lazy as _
 from parquet_archive.checks import WILDCARD_IGNORED_COLUMNS
 from parquet_archive.conf import ALL_FIELDS, get_column_spec
 from parquet_archive.schema import (
-    DATE_FIELD_TYPES, field_of_path, polars_type_for_field, repeats_rows, to_polars_schema, widens
+    DATE_FIELD_TYPES, field_of_path, polars_type_for_field, relations_blocking_delete, repeats_rows, to_polars_schema,
+    widens
 )
 
 INDEXING_RETRY_AFTER = timedelta(hours=1)
+
+BLOCKING_RELATIONS = 'its rows are deleted after archiving and these relations prevent it'
 
 SPEC_KEYS = ('fields', 'exclude', 'filter', 'ordering', 'ignore_db_columns')
 
@@ -326,9 +329,11 @@ class ArchivePolicy(models.Model):
         the table that no field maps to (see orphan_columns), a field outside
         the saved columns (without a column spec in the code), a field whose
         type the archive does not support, a field whose current type does not
-        widen the saved one (see widens; not on PostgreSQL), or a field of the
-        filter or of the ordering removed. Empty when the policy can run. A
-        field whose type changed is archived with its current type (see
+        widen the saved one (see widens; not on PostgreSQL), a field of the
+        filter or of the ordering removed, or a relation that the delete of
+        the archived rows would cascade to or be blocked by (see
+        relations_blocking_delete). Empty when the policy can run. A field
+        whose type changed is archived with its current type (see
         get_column_types).
         """
         model = self.content_type.model_class()
@@ -395,6 +400,9 @@ class ArchivePolicy(models.Model):
             *(item.removeprefix('-') for item in self.get_ordering() if item != '?'),
         ])
         problems += [f'{path} is no longer in the model' for path in paths if field_of_path(model, path) is None]
+        relations = relations_blocking_delete(model)
+        if relations:
+            problems.append(f'{BLOCKING_RELATIONS}: {", ".join(relations)}')
         # NOTE: The column spec and the saved columns report the same unsupported field
         return list(dict.fromkeys(problems))
 

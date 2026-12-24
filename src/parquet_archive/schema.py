@@ -59,6 +59,9 @@ WIDENING_TYPES = {('Date', 'Datetime'), ('Int64', 'String')}
 DATE_FIELD_TYPES = ('DateField', 'DateTimeField')
 
 BLOCKING_ON_DELETE = (models.CASCADE, models.PROTECT, models.RESTRICT)
+if hasattr(models, 'DB_CASCADE'):
+    # NOTE: Django 6.1 cascades in the database, and its on_delete does nothing in the collector
+    BLOCKING_ON_DELETE += (models.DB_CASCADE,)
 
 
 TIMESTAMPED_FILE_REGEX = re.compile(r'^\d{8}T\d{6}_')
@@ -230,7 +233,7 @@ def repeats_rows(model, path):
 def relations_blocking_delete(model):
     """
     Relations that make it unsafe to delete the model's rows after archiving them:
-    - FKs from other models with CASCADE: would delete rows that are not archived;
+    - FKs from other models with CASCADE or DB_CASCADE: would delete rows that are not archived;
     - FKs with PROTECT/RESTRICT: the delete would fail after the parquet files were written;
     - ManyToMany and GenericRelation: the related rows would be deleted along with them.
     """

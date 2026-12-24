@@ -1,10 +1,13 @@
 from datetime import date, datetime, timezone as dt_timezone
+from unittest import skipUnless
+from unittest.mock import patch
 
 import polars as pl
 
 from parameterized import parameterized
 
 from django.core.management import call_command
+from django.db import models
 from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 
@@ -163,6 +166,13 @@ class RelationsBlockingDeleteTest(SimpleTestCase):
 
     def test_fk_with_protect(self):
         self.assertEqual(relations_blocking_delete(Customer), ['example.ApiRequest.customer (PROTECT)'])
+
+    @skipUnless(hasattr(models, 'DB_CASCADE'), 'on_delete in the database is from Django 6.1')
+    def test_fk_with_cascade_in_the_database(self):
+        relation = ApiRequest._meta.get_field('customer').remote_field
+
+        with patch.object(relation, 'on_delete', models.DB_CASCADE):
+            self.assertEqual(relations_blocking_delete(Customer), ['example.ApiRequest.customer (DB_CASCADE)'])
 
     def test_many_to_many_and_cascade_wrapped_like_polymorphic(self):
         self.assertEqual(

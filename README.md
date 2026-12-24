@@ -187,7 +187,10 @@ archived, with an error in the log, and the other tables are still archived:
 - a field of the filter or of the ordering no longer in the model: declare
   `filter` or `ordering` in the code, or save the policy, where the admin asks
   for another one;
-- a field whose type the archive does not support.
+- a field whose type the archive does not support;
+- a relation from another model added with `CASCADE`, `PROTECT` or `RESTRICT`,
+  or a `ManyToMany`, which the form also rejects: deleting the archived rows
+  would delete the related ones without archiving them, or fail.
 
 A saved column that left both the model and the table is skipped, with a line
 in the log, and the other columns are archived. A renamed field is a saved

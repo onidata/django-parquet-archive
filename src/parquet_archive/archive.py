@@ -18,6 +18,7 @@ from django.db.models import Func, IntegerField, TextField, Value
 from django.db.models.functions import Cast, Coalesce
 from django.utils import timezone
 
+from parquet_archive.checks import problem_hint
 from parquet_archive.conf import get_storage
 from parquet_archive.models import ArchiveFile, ArchivePolicy
 from parquet_archive.query import FILE_COLUMN, READ_ERRORS, ArchiveFolder
@@ -350,8 +351,8 @@ def _archive_policy(storage, policy):
     problems = policy.model_problems()
     if problems:
         raise ArchiveError(
-            f'Archive policy {policy} no longer matches its model, fix PARQUET_ARCHIVE_COLUMNS or save the policy '
-            f'again in the admin: {"; ".join(problems)}.'
+            f'Archive policy {policy} cannot run: {"; ".join(problems)}. '
+            f'{" ".join(dict.fromkeys(map(problem_hint, problems)))}'
         )
 
     dropped = policy.get_dropped_fields()

@@ -11,7 +11,7 @@ from django.test import TestCase
 from parquet_archive.checks import check_archive_policies
 from parquet_archive.models import ArchivePolicy
 from tests.base import API_REQUEST_CONFIG, create_policy
-from tests.example.models import Payment
+from tests.example.models import Event, Payment
 
 
 class CheckArchivePoliciesTest(TestCase):
@@ -59,6 +59,24 @@ class CheckArchivePoliciesTest(TestCase):
         )])
         self.assertIn('PARQUET_ARCHIVE_COLUMNS: "fields" archives them and "exclude" leaves them out', warnings[0].hint)
         self.assertIn('keeps the saved columns, so a new field stays out', warnings[0].hint)
+
+    def test_relation_that_the_delete_would_cascade_to_is_a_warning(self):
+        create_policy(Event, config={
+            'rows_per_file': 1,
+            'filter': {'fields': ['happened_at'], 'keep_for': 1, 'unit': 'days'},
+            'ordering': ['-happened_at'],
+            'schema': {'id': 'Int64', 'happened_at': 'Datetime'},
+        })
+
+        warnings = check_archive_policies(databases=['default'])
+
+        self.assertEqual([(warning.id, warning.msg) for warning in warnings], [(
+            'parquet_archive.W001',
+            'The archive policy cannot run: its rows are deleted after archiving and these relations prevent it: '
+            'example.Delivery.event_ptr (CASCADE).',
+        )])
+        self.assertIn('SET_NULL does not fix it', warnings[0].hint)
+        self.assertNotIn('again in the admin', warnings[0].hint)
 
     def test_policy_of_a_removed_model_is_an_info(self):
         gone = ContentType.objects.create(app_label='example', model='gone')
