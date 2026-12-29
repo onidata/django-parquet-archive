@@ -14,7 +14,10 @@ from django.contrib.admin.utils import quote
 from django.contrib.admin.views.main import ChangeList
 from django.contrib.auth.models import Permission, User
 from django.contrib.contenttypes.models import ContentType
+from django.core.paginator import Paginator
+from django.db import connection
 from django.test import TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.formats import date_format
@@ -27,7 +30,7 @@ from parquet_archive.models import ArchiveFile, ArchivePolicy
 from parquet_archive.query import ArchiveFolder, ArchiveQuery, IndexedQuery
 from tests.base import API_REQUEST_CONFIG, SAVED_COLUMNS, ArchivedRequestsMixin, ArchiveStorageMixin, create_policy
 from tests.example.admin import ApiRequestAdmin
-from tests.example.models import ApiRequest, Order, Payment
+from tests.example.models import ApiRequest, Customer, Order, Payment
 
 try:
     from botocore.exceptions import ClientError
@@ -394,6 +397,46 @@ class ArchiveAdminMixinTest(SuperuserMixin, ArchivedRequestsMixin, TestCase):
 
     def test_detail_of_row_outside_the_archive_returns_404(self):
         self.assertEqual(self.client.get(self._detail_url(uuid4())).status_code, 404)
+
+    def test_detail_follows_the_permission_of_the_row(self):
+        def has_view_permission(model_admin, request, obj=None):
+            return obj is None or obj.pk == self.old_requests[0].pk
+
+        with patch.object(ApiRequestAdmin, 'has_view_permission', has_view_permission), \
+                patch.object(ApiRequestAdmin, 'has_change_permission', return_value=False):
+            allowed = self.client.get(self._detail_url(self.old_requests[0].pk))
+            refused = self.client.get(self._detail_url(self.old_requests[1].pk))
+
+        self.assertEqual((allowed.status_code, refused.status_code), (200, 403))
+
+    def test_detail_leaves_out_the_fields_in_the_exclude_of_the_admin(self):
+        with patch.object(ApiRequestAdmin, 'exclude', ('body', 'customer')):
+            response = self.client.get(self._detail_url(self.old_requests[0].pk))
+
+        labels = [str(label) for label, _value in response.context['fields']]
+        self.assertIn('url', labels)
+        self.assertNotIn('body', labels)
+        self.assertNotIn('customer', labels)
+
+    def test_list_select_related_brings_the_relations_in_one_query(self):
+        ApiRequest.objects.create(
+            requested_at=self.old_requests[0].requested_at, customer=Customer.objects.create(name='Bob')
+        )
+        archive_tables()
+
+        def customer_name(model_admin, obj):
+            return obj.customer and obj.customer.name
+
+        with patch.object(ApiRequestAdmin, 'customer_name', customer_name, create=True), \
+                patch.object(ApiRequestAdmin, 'list_display', ('id', 'customer_name')), \
+                patch.object(ApiRequestAdmin, 'list_select_related', ('customer',)), \
+                CaptureQueriesContext(connection) as queries:
+            response = self.client.get(self.url, ARCHIVE)
+
+        self.assertContains(response, 'Alice')
+        self.assertContains(response, 'Bob')
+        reads = [query for query in queries if 'FROM "example_customer" WHERE' in query['sql']]
+        self.assertEqual(len(reads), 1)
 
     @skipUnless(ClientError, 'the s3 extra is not installed')
     def test_folder_that_s3_refuses_to_list_shows_the_error(self):
@@ -806,6 +849,57 @@ class ArchiveAdminIndexTest(SuperuserMixin, ArchivedRequestsMixin, TestCase):
 
         self.assertIn(night, self._ids(response))
         self.assertEqual(response.context['cl'].archive_period, (self.days[1], self.days[1]))
+
+    def test_period_of_the_date_hierarchy_lists_the_rows_of_the_archive(self):
+        day = self.days[2]
+        with patch.object(ApiRequestAdmin, 'date_hierarchy', 'requested_at'):
+            response = self.client.get(self.url, {
+                **ARCHIVE, 'requested_at__year': day.year, 'requested_at__month': day.month
+            })
+
+        self.assertEqual(self._ids(response), [self.old_requests[2].id])
+
+    def test_list_editable_is_ignored(self):
+        with patch.object(ApiRequestAdmin, 'list_editable', ('method',)):
+            response = self.client.get(self.url, ARCHIVE)
+
+        self.assertEqual(len(self._ids(response)), 3)
+
+    def test_paginator_of_the_admin_is_not_used(self):
+        class EstimatePaginator(Paginator):
+
+            @property
+            def count(self):
+                return super().count if self.object_list.query.where else 1000
+
+        with patch.object(ApiRequestAdmin, 'paginator', EstimatePaginator):
+            response = self.client.get(self.url, ARCHIVE)
+
+        self.assertEqual(response.context['cl'].result_count, 3)
+
+    def test_invalid_parameter_shows_the_database_without_the_archive_message(self):
+        response = self.client.get(self.url, {**ARCHIVE, 'status_code__exact': 'x'}, follow=True)
+
+        self.assertNotIsInstance(response.context['cl'], ArchiveChangeList)
+        self.assertEqual(self._messages(response), [])
+
+    def test_changing_the_data_source_drops_the_ordering_by_the_number_of_the_column(self):
+        for params in ({}, ARCHIVE):
+            with self.subTest(params=params):
+                changelist = self.client.get(self.url, {**params, 'o': '3'}).context['cl']
+
+                database, archive = changelist.filter_specs[0].choices(changelist)
+                self.assertEqual(database['query_string'], '?')
+                self.assertEqual(archive['query_string'], '?data_source=archive')
+
+    def test_rows_tied_in_the_column_follow_the_ordering_of_the_admin(self):
+        oldest_first = [request.id for request in self.old_requests]
+        with patch.object(ApiRequestAdmin, 'list_display', ('id', 'reference_date')):
+            for ordering, expected in (('requested_at', oldest_first), ('-requested_at', oldest_first[::-1])):
+                with self.subTest(ordering=ordering), patch.object(ApiRequestAdmin, 'ordering', (ordering,)):
+                    response = self.client.get(self.url, {**ARCHIVE, 'o': '1'})
+
+                    self.assertEqual(self._ids(response), expected)
 
     def test_extreme_date_in_filter_is_an_invalid_parameter(self):
         response = self.client.get(self.url, {**ARCHIVE, 'requested_at__lte': '9999-12-31 23:59:59.999999+00:00'})

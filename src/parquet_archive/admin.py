@@ -14,6 +14,7 @@ from django.contrib.admin.options import IncorrectLookupParameters
 from django.contrib.admin.utils import display_for_field, display_for_value, quote, unquote
 from django.contrib.admin.views.main import ORDER_VAR, PAGE_VAR, ChangeList
 from django.core.exceptions import FieldDoesNotExist, ObjectDoesNotExist, PermissionDenied, ValidationError
+from django.core.paginator import Paginator
 from django.db import models, transaction
 from django.db.models import Count, Q, prefetch_related_objects
 from django.db.models.constants import LOOKUP_SEP
@@ -104,17 +105,19 @@ class DataSourceFilter(admin.SimpleListFilter):
         return ((self.ARCHIVE, _('Archive')),)
 
     def choices(self, changelist):
+        # NOTE: The ordering of the URL is the number of a column, which the other list may not have (e.g. the action
+        # checkbox)
         remove = [self.parameter_name]
         if self.value() == self.ARCHIVE:
             remove += [param for list_filter in changelist.filter_specs for param in list_filter.expected_parameters()]
         yield {
             'selected': self.value() is None,
-            'query_string': changelist.get_query_string(remove=remove),
+            'query_string': changelist.get_query_string({ORDER_VAR: None}, remove),
             'display': _('Database'),
         }
         yield {
             'selected': self.value() == self.ARCHIVE,
-            'query_string': changelist.get_query_string({self.parameter_name: self.ARCHIVE}),
+            'query_string': changelist.get_query_string({self.parameter_name: self.ARCHIVE, ORDER_VAR: None}),
             'display': _('Archive'),
         }
 
@@ -179,8 +182,9 @@ class ArchiveChangeList(ChangeList):
         Field filters, search and ordering are translated by ArchiveQuery, and
         whatever is not in the archive columns is ignored with a warning.
         """
-        # NOTE: Facets and date_hierarchy run aggregations on the database
+        # NOTE: Facets and date_hierarchy run aggregations on the database, and list_editable saves the rows in it
         self.add_facets = self.is_facets_optional = False
+        self.list_editable = ()
         (
             self.filter_specs,
             self.has_filters,
@@ -196,7 +200,7 @@ class ArchiveChangeList(ChangeList):
         lookups = dict(remaining_lookup_params)
         for list_filter in field_filters:
             lookups.update(list_filter.used_parameters)
-        ordering = self.get_ordering(request, self.model._default_manager.none())
+        ordering = self.get_ordering(request, self.root_queryset)
         has_ordering = ORDER_VAR in self.params or self.model_admin.get_ordering(request) or self.lookup_opts.ordering
         if self.index_field and not has_ordering:
             # NOTE: Without an ordering of the admin or of the model, the archive is listed by the index field, which
@@ -393,7 +397,8 @@ class ArchiveChangeList(ChangeList):
 
         # NOTE: Replaces select_related, which does not exist for instances read from parquet
         relations = []
-        for field_name in self.list_display:
+        select_related = self.list_select_related if isinstance(self.list_select_related, (list, tuple)) else ()
+        for field_name in [*self.list_display, *select_related]:
             try:
                 field = self.lookup_opts.get_field(field_name)
             except FieldDoesNotExist:
@@ -452,9 +457,17 @@ class ArchiveAdminMixin:
         return super().get_actions(request, action_location=action_location)
 
     def changelist_view(self, request, extra_context=None):
-        if self.is_archive(request):
+        response = super().changelist_view(request, extra_context=extra_context)
+        # NOTE: An invalid parameter redirects to the list of the database, which would show the message
+        if self.is_archive(request) and response.status_code == 200:
             self.message_user(request, _('Showing archived rows (parquet files), read-only.'), messages.INFO)
-        return super().changelist_view(request, extra_context=extra_context)
+        return response
+
+    def get_paginator(self, request, queryset, per_page, orphans=0, allow_empty_first_page=True):
+        if self.is_archive(request):
+            # NOTE: The paginator of the admin may count with SQL (e.g. an estimate)
+            return Paginator(queryset, per_page, orphans, allow_empty_first_page)
+        return super().get_paginator(request, queryset, per_page, orphans, allow_empty_first_page)
 
     def get_urls(self):
         info = self.opts.app_label, self.opts.model_name
@@ -518,6 +531,9 @@ class ArchiveAdminMixin:
             return redirect(f'{changelist_url}?{urlencode(changelist_params)}')
         if not rows:
             raise Http404(_('Row %(pk)s not found in the archive.') % {'pk': object_id})
+        if not self.has_view_or_change_permission(request, rows[0]):
+            raise PermissionDenied
+        exclude = self.get_exclude(request, rows[0]) or ()
 
         context = {
             **self.admin_site.each_context(request),
@@ -526,7 +542,8 @@ class ArchiveAdminMixin:
             'subtitle': object_id,
             'fields': [
                 (field.verbose_name, self._archive_display_value(rows[0], field))
-                for field in self.opts.concrete_fields if field.attname in query.columns
+                for field in self.opts.concrete_fields
+                if field.attname in query.columns and field.name not in exclude
             ] + [
                 # NOTE: Columns of fields removed from the model (or renamed) are shown with the name in the file
                 (name, display_for_value(value, self.get_empty_value_display()))
