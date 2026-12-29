@@ -1,10 +1,10 @@
 from parameterized import parameterized
 
 from django.contrib.contenttypes.models import ContentType
-from django.test import TestCase
+from django.test import TestCase, override_settings
 
 from parquet_archive.forms import ArchivePolicyForm
-from tests.base import API_REQUEST_CONFIG, create_policy
+from tests.base import API_REQUEST_CONFIG, SAVED_COLUMNS, create_policy
 from tests.example.models import ApiRequest, Customer
 
 
@@ -26,6 +26,7 @@ class ArchivePolicyFormTest(TestCase):
     def _choices(self, form, field):
         return [value for value, _ in form.fields[field].choices]
 
+    @override_settings(PARQUET_ARCHIVE_COLUMNS=SAVED_COLUMNS)
     def test_saves_config_with_schema_derived_from_columns_and_primary_key(self):
         form = ArchivePolicyForm(data=self._form_data())
 
@@ -62,6 +63,7 @@ class ArchivePolicyFormTest(TestCase):
                 self.assertEqual(self._choices(form, field), [])
                 self.assertEqual(form.fields[field].help_text, 'Choose the model to list its fields.')
 
+    @override_settings(PARQUET_ARCHIVE_COLUMNS=SAVED_COLUMNS)
     def test_creation_lists_fields_of_the_chosen_model_already_selected(self):
         form = ArchivePolicyForm(initial={'content_type': str(ContentType.objects.get_for_model(ApiRequest).pk)})
 
@@ -80,6 +82,7 @@ class ArchivePolicyFormTest(TestCase):
         )
         self.assertIn('-requested_at', self._choices(form, 'ordering'))
 
+    @override_settings(PARQUET_ARCHIVE_COLUMNS=SAVED_COLUMNS)
     def test_ordering_field_is_always_saved(self):
         form = ArchivePolicyForm(data=self._form_data(ordering='-reference_date', columns=['status_code']))
 
@@ -88,6 +91,7 @@ class ArchivePolicyFormTest(TestCase):
             form.save().config['schema'], {'id': 'String', 'status_code': 'Int64', 'reference_date': 'Date'}
         )
 
+    @override_settings(PARQUET_ARCHIVE_COLUMNS=SAVED_COLUMNS)
     def test_without_ordering_saves_only_the_columns(self):
         form = ArchivePolicyForm(data=self._form_data(ordering='', columns=['status_code']))
 
@@ -96,6 +100,7 @@ class ArchivePolicyFormTest(TestCase):
         self.assertEqual(config['ordering'], [])
         self.assertEqual(config['schema'], {'id': 'String', 'status_code': 'Int64'})
 
+    @override_settings(PARQUET_ARCHIVE_COLUMNS=SAVED_COLUMNS)
     def test_rejects_column_without_supported_type(self):
         form = ArchivePolicyForm(data=self._form_data(columns=['external_code']))
 
@@ -168,3 +173,56 @@ class ArchivePolicyFormTest(TestCase):
         self.assertEqual(self._choices(form, 'unit'), ['days', 'months', 'years', 'weeks'])
         self.assertIn('retry_of__customer__registered_at', self._choices(form, 'date_fields'))
         self.assertIn('requested_at,-status_code', self._choices(form, 'ordering'))
+
+    @parameterized.expand([
+        ('of_the_model', {'example.apirequest': {'fields': '__all__', 'exclude': ['external_code', 'body']}}),
+        ('of_every_model', {'*': {'fields': '__all__', 'exclude': ['external_code', 'body']}}),
+    ])
+    def test_columns_declared_in_the_settings_are_not_changed_in_the_form(self, _, spec):
+        declared = [
+            'requested_at', 'url', 'method', 'status_code', 'amount', 'success', 'reference_date', 'headers',
+            'duration', 'customer_id', 'retry_of_id',
+        ]
+        content_type = ContentType.objects.get_for_model(ApiRequest)
+        with self.settings(PARQUET_ARCHIVE_COLUMNS=spec):
+            page = ArchivePolicyForm(initial={'content_type': content_type.pk, 'columns': ['url']})
+            creation = ArchivePolicyForm(data=self._form_data(columns=['url']))
+            self.assertTrue(creation.is_valid(), creation.errors)
+            policy = creation.save()
+            edition = ArchivePolicyForm(instance=policy, data=self._form_data(columns=['body'], keep_for=6))
+            self.assertTrue(edition.is_valid(), edition.errors)
+            edition.save()
+
+        for form in (page, creation, edition):
+            self.assertTrue(form.fields['columns'].disabled)
+            self.assertEqual(self._choices(form, 'columns'), declared)
+            self.assertEqual(form.initial['columns'], declared)
+            self.assertIn('Declared in PARQUET_ARCHIVE_COLUMNS', form.fields['columns'].help_text)
+        self.assertEqual(page['columns'].as_widget().count(' selected'), len(declared))
+        self.assertEqual(policy.config['filter']['keep_for'], 6)
+        self.assertEqual(list(policy.config['schema']), ['id', *declared])
+
+    @parameterized.expand([
+        ('with_an_unsupported_field', {'fields': '__all__'}),
+        ('with_only_the_primary_key', {'fields': ['id']}),
+        ('with_a_field_out_of_the_model', {'fields': ['id', 'gone']}),
+    ])
+    def test_policy_stopped_by_the_declared_columns_can_still_be_deactivated(self, _, spec):
+        policy = create_policy()
+        with self.settings(PARQUET_ARCHIVE_COLUMNS={'example.apirequest': spec}):
+            form = ArchivePolicyForm(instance=policy, data=self._form_data(active=False))
+
+            self.assertTrue(form.is_valid(), form.errors)
+            form.save()
+
+        policy.refresh_from_db()
+        self.assertFalse(policy.active)
+
+    @override_settings(PARQUET_ARCHIVE_COLUMNS=SAVED_COLUMNS)
+    def test_columns_are_selected_in_the_form_when_the_settings_only_exclude(self):
+        form = ArchivePolicyForm(instance=create_policy(), data=self._form_data(columns=['url']))
+
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertFalse(form.fields['columns'].disabled)
+        self.assertNotIn('PARQUET_ARCHIVE_COLUMNS', form.fields['columns'].help_text)
+        self.assertEqual(list(form.save().config['schema']), ['id', 'requested_at', 'url'])

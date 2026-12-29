@@ -166,7 +166,7 @@ saved policy, and the rest (always the age, `rows_per_file` and `active`) stays
 as saved in the admin:
 
 - `fields`: `'__all__'` or a list of fields, by name or column name (`customer`
-  or `customer_id`);
+  or `customer_id`). The form of the policy shows these columns as read-only;
 - `exclude`: fields left out of the files, whose values are deleted with the
   rows. A field cannot be in both lists, the primary key cannot be excluded, and
   without the date field of the ordering the table has no index field;

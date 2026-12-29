@@ -191,6 +191,13 @@ msgstr "campos"
 msgid "The primary key is always saved."
 msgstr "A chave primária é sempre salva."
 
+msgid ""
+"Declared in PARQUET_ARCHIVE_COLUMNS, in the project settings, and not changed "
+"here."
+msgstr ""
+"Definidos em PARQUET_ARCHIVE_COLUMNS, no settings do projeto, e não mudam por "
+"aqui."
+
 msgid "Choose the model to list its fields."
 msgstr "Escolha o model para listar os campos."
 

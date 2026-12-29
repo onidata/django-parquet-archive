@@ -7,7 +7,8 @@ from django.contrib.admin.widgets import FilteredSelectMultiple, get_select2_lan
 from django.contrib.contenttypes.models import ContentType
 from django.utils.translation import gettext, gettext_lazy as _
 
-from parquet_archive.models import ArchivePolicy
+from parquet_archive.conf import get_column_spec
+from parquet_archive.models import ArchivePolicy, spec_columns
 from parquet_archive.schema import (
     compact_type, date_field_paths, field_of_path, polars_type_for_field, relations_blocking_delete
 )
@@ -145,6 +146,9 @@ class ArchivePolicyForm(forms.ModelForm):
             self.fields['columns'].help_text = f"{self.fields['columns'].help_text} {unsupported_text}"
         if not self.instance.pk:
             self.initial.setdefault('columns', [value for value, _ in column_choices])
+        spec = get_column_spec(ContentType.objects.get_for_model(model, for_concrete_model=False))
+        if 'fields' in spec:
+            self._lock_columns(spec_columns(model, spec))
 
         # NOTE: A saved path outside the choices (e.g. more than one relation deep) stays available
         date_choices = {path: f'{path} ({description})' for path, description in date_field_paths(model)}
@@ -167,6 +171,19 @@ class ArchivePolicyForm(forms.ModelForm):
         if saved_ordering:
             ordering_choices.setdefault(saved_ordering, saved_ordering)
         self.fields['ordering'].choices = list(ordering_choices.items())
+
+    def _lock_columns(self, columns):
+        """Shows the columns of the column spec, which the ones selected here would not change."""
+        field = self.fields['columns']
+        choices = [(value, label) for value, label in field.choices if value in columns]
+        # NOTE: FilteredSelectMultiple ignores disabled in the list of the chosen ones, and browsers show size 1 as a
+        # dropdown
+        field.widget = forms.SelectMultiple(attrs={'size': max(len(choices), 2)})
+        field.choices = choices
+        field.disabled, field.required = True, False
+        locked_text = gettext('Declared in PARQUET_ARCHIVE_COLUMNS, in the project settings, and not changed here.')
+        field.help_text = f'{locked_text} {field.help_text}'
+        self.initial['columns'] = [value for value, _ in choices]
 
     def clean(self):
         cleaned_data = super().clean()

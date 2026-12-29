@@ -99,6 +99,7 @@ class ArchivePolicyAdminTest(SuperuserMixin, TestCase):
         self.assertContains(response, 'admin/js/vendor/select2/i18n/pt-BR.js')
         self.assertContains(response, 'lang="pt-BR"')
 
+    @override_settings(PARQUET_ARCHIVE_COLUMNS=SAVED_COLUMNS)
     def test_creates_policy_through_the_admin(self):
         response = self.client.post(
             self.add_url, policy_data(content_type=self.content_type.pk, columns=['requested_at', 'status_code'])
@@ -274,6 +275,7 @@ class ArchivePolicyHistoryTest(SuperuserMixin, TestCase):
 
         self.assertEqual(message, 'Changed schema.amount: Decimal(10, 2) -> Decimal(14,2).')
 
+    @override_settings(PARQUET_ARCHIVE_COLUMNS=SAVED_COLUMNS)
     def test_records_the_columns_added_and_removed(self):
         policy = create_policy(config={
             **API_REQUEST_CONFIG, 'schema': {**API_REQUEST_CONFIG['schema'], 'removed_field': 'String'}
