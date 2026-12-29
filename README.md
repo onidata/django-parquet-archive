@@ -315,6 +315,8 @@ uv sync
 uv run pytest
 # Minimum supported Django version
 uv run --with 'django~=5.2.0' pytest
+# With the S3 test (the server runs in the test) and in a local PostgreSQL
+TEST_POSTGRES_HOST=localhost uv run --extra s3 --group integration pytest
 ```
 
 ### Releasing
