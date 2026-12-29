@@ -15,7 +15,7 @@ from django.utils import timezone
 
 from parquet_archive.models import ArchivePolicy
 from tests.base import API_REQUEST_CONFIG, SAVED_COLUMNS, create_policy
-from tests.example.models import ApiRequest
+from tests.example.models import ApiRequest, Payment
 
 
 @override_settings(PARQUET_ARCHIVE_COLUMNS=SAVED_COLUMNS)
@@ -63,7 +63,6 @@ class ArchivePolicyTest(TestCase):
         self.assertEqual((types['customer__gone'], types['external_code']), ('Float64', 'String'))
 
     def test_get_archive_info_keeps_columns_in_model_order(self):
-        # NOTE: Postgres jsonb does not keep the key order and it defines the parquet columns
         shuffled_schema = dict(reversed(API_REQUEST_CONFIG['schema'].items()))
         policy = create_policy(config={**API_REQUEST_CONFIG, 'schema': shuffled_schema})
 
@@ -80,11 +79,26 @@ class ArchivePolicyTest(TestCase):
 
         self.assertEqual(ids, [at_cutoff.id])
 
+    @parameterized.expand([
+        ('days', timedelta(days=2)),
+        ('months', relativedelta(months=2)),
+        ('years', relativedelta(years=2)),
+    ])
+    @freeze_time('2026-12-01 10:00:00')
+    def test_get_filter_with_each_unit(self, unit, age):
+        policy = create_policy(config={
+            **API_REQUEST_CONFIG,
+            'filter': {'fields': ['requested_at'], 'keep_for': 2, 'unit': ArchivePolicy.TimeUnit(unit).value},
+        })
+        at_cutoff = ApiRequest.objects.create(requested_at=timezone.now() - age)
+        ApiRequest.objects.create(requested_at=timezone.now() - age + timedelta(seconds=1))
+
+        self.assertEqual(list(ApiRequest.objects.filter(policy.get_filter())), [at_cutoff])
+
     def test_get_filter_without_date_fields_raises_error(self):
         policy = create_policy()
         policy.config['filter']['fields'] = []
 
-        # NOTE: An empty Q() would select (and delete) the whole table
         with self.assertRaises(ValueError):
             policy.get_filter()
 
@@ -100,6 +114,7 @@ class ArchivePolicyTest(TestCase):
     @parameterized.expand([
         ('without_ordering', []),
         ('not_a_date', ['status_code']),
+        ('text_not_null', ['method']),
         ('date_that_accepts_null', ['reference_date']),
         ('date_only_after_another_field', ['status_code', '-requested_at']),
         ('date_of_a_relation', ['customer__registered_at']),
@@ -116,6 +131,20 @@ class ArchivePolicyTest(TestCase):
         self.assertTrue(policy.claim_indexing())
         self.assertFalse(policy.claim_indexing())
         self.assertIsNotNone(ArchivePolicy.objects.get().indexing_requested_at)
+
+    def test_claims_the_indexing_and_finds_the_index_field_of_its_own_policy(self):
+        policy = create_policy()
+        payment_policy = create_policy(Payment, config={
+            'rows_per_file': 1,
+            'filter': {'fields': ['paid_on'], 'keep_for': 1, 'unit': 'days'},
+            'ordering': ['-paid_on'],
+            'schema': {'id': 'Int64', 'paid_on': 'Date', 'description': 'String'},
+        })
+
+        self.assertTrue(policy.claim_indexing())
+        self.assertTrue(payment_policy.claim_indexing())
+        self.assertEqual(ArchivePolicy.get_with_index_field(ApiRequest), (policy, 'requested_at'))
+        self.assertEqual(ArchivePolicy.get_with_index_field(Payment), (payment_policy, 'paid_on'))
 
     @parameterized.expand([
         ('pending_for_more_than_an_hour', {'indexing_requested_at': timedelta(hours=-2)}),
@@ -197,6 +226,7 @@ class ModelProblemsTest(TestCase):
         ('primary_key_as_pk', {'schema': {'pk': 'String', **{key: SCHEMA[key] for key in SCHEMA if key != 'id'}}}),
         ('field_of_a_relation', {'schema': {**SCHEMA, 'customer__name': 'String'}}),
         ('random_ordering', {'ordering': ['-requested_at', '?']}),
+        ('other_unit_of_the_age', {'filter': {**API_REQUEST_CONFIG['filter'], 'unit': 'weeks'}}),
     ])
     def test_other_columns_and_orderings_that_values_and_order_by_take(self, _, config):
         self.assertEqual(self._policy(**config).model_problems(), [])
@@ -222,6 +252,15 @@ class ModelProblemsTest(TestCase):
          'customer__gone_at is no longer in the model'),
         ('ordering', {'ordering': ['-gone_at']}, 'gone_at is no longer in the model'),
         ('transform_of_a_removed_field', {'ordering': ['gone_at__date']}, 'gone_at__date is no longer in the model'),
+        ('filter_field_that_is_no_longer_a_date', {'filter': {**API_REQUEST_CONFIG['filter'], 'fields': ['url']}},
+         'url in the filter is not a date field'),
+        ('time_of_the_filter_field', {'filter': {**API_REQUEST_CONFIG['filter'], 'fields': ['requested_at__time']}},
+         'requested_at__time in the filter is not a date field'),
+        ('filter_field_through_many_rows',
+         {'filter': {**API_REQUEST_CONFIG['filter'], 'fields': ['retries__requested_at']}},
+         'retries__requested_at goes through a relation with many rows, which would repeat the archived rows'),
+        ('unit_in_the_singular', {'filter': {**API_REQUEST_CONFIG['filter'], 'unit': 'day'}},
+         'day is not a unit of the age (days, months or years)'),
     ])
     def test_problems(self, _, config, problem):
         self.assertEqual(self._policy(**config).model_problems(), [problem])
@@ -232,6 +271,18 @@ class ModelProblemsTest(TestCase):
         self.assertEqual(policy.model_problems(), [])
         self.assertEqual(policy.get_dropped_fields(), ['gone'])
         self.assertNotIn('gone', policy.get_schema_fields())
+
+    def test_problems_after_a_skipped_and_a_removed_column(self):
+        policy = self._policy(schema={'gone': 'String', **SCHEMA, 'customer__gone': 'String', 'customer__left': 'Date'})
+
+        self.assertEqual(policy.model_problems(), [
+            'the saved column customer__gone is no longer in the model',
+            'the saved column customer__left is no longer in the model',
+        ])
+
+    @override_settings(PARQUET_ARCHIVE_COLUMNS={'example.apirequest': {'exclude': ['external_code', 'customer']}})
+    def test_foreign_key_excluded_by_its_field_name_is_not_archived(self):
+        self.assertNotIn('customer_id', self._policy().get_schema_fields())
 
     def test_filter_field_that_left_the_model_is_a_problem(self):
         policy = self._policy(filter={**API_REQUEST_CONFIG['filter'], 'fields': ['requested_at', 'gone_at']})
@@ -262,4 +313,6 @@ class ModelProblemsTest(TestCase):
         policy = ArchivePolicy.objects.create(content_type=gone, config=API_REQUEST_CONFIG)
 
         self.assertEqual(policy.model_problems(), ['its model is no longer in the project'])
+        self.assertEqual(policy.get_dropped_fields(), [])
+        self.assertEqual(policy.get_column_types(), API_REQUEST_CONFIG['schema'])
         self.assertEqual(policy.get_schema_fields(), list(API_REQUEST_CONFIG['schema']))

@@ -1,8 +1,10 @@
 import json
 import operator
 import posixpath
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone as dt_timezone
+from decimal import Decimal
 from functools import reduce
 
 import polars as pl
@@ -17,14 +19,21 @@ from django.utils.text import smart_split, unescape_string_literal
 
 from parquet_archive.conf import get_storage
 from parquet_archive.schema import (
-    DECIMAL_TYPE_REGEX, index_value, model_folder, polars_type_for_field, sort_newest_first, start_of_day,
-    to_polars_schema
+    DECIMAL_TYPE_REGEX, MAX_DECIMAL_DIGITS, index_value, model_folder, polars_type_for_field, sort_newest_first,
+    start_of_day, to_polars_schema
 )
 
 try:
+    from botocore.exceptions import BotoCoreError, ClientError
     from storages.backends.s3boto3 import S3Boto3Storage
-except ImportError:  # NOTE: django-storages is optional (the "s3" extra)
-    S3Boto3Storage = None
+    S3_ERRORS = (BotoCoreError, ClientError)
+except ImportError:  # The s3 extra is optional
+    S3Boto3Storage, S3_ERRORS = None, ()
+
+
+def _value_field(field):
+    """Field that converts the values: a GeneratedField leaves them as they are."""
+    return field.output_field if isinstance(field, models.GeneratedField) else field
 
 
 def _exact(column, value):
@@ -57,7 +66,7 @@ OPERATORS = {
     'isnull': _isnull,
 }
 
-# NOTE: (function, ignore_case) pairs: the "i" lookups compare the column and the value in lowercase
+# (function, ignore_case)
 TEXT_OPERATORS = {
     'iexact': (operator.eq, True),
     'contains': (_contains, False),
@@ -68,26 +77,26 @@ TEXT_OPERATORS = {
     'iendswith': (_endswith, True),
 }
 
-# NOTE: Same search_fields prefixes as ModelAdmin.get_search_results ('@' becomes icontains)
+# The prefixes of ModelAdmin.search_fields
 SEARCH_PREFIXES = {'^': 'istartswith', '=': 'iexact', '@': 'icontains'}
 
-# NOTE: Source file of each row, so pagination rereads only the files of the page
+# Source file of each row
 FILE_COLUMN = '_parquet_archive_file'
 
-# NOTE: A missing or unreadable file fails with OSError in the Django storage and with a polars error on S3
-READ_ERRORS = (OSError, pl.exceptions.PolarsError)
+# A missing file is an OSError in the Django storage and a polars error on S3, where listing the folder is a boto3 error
+READ_ERRORS = (OSError, pl.exceptions.PolarsError, *S3_ERRORS)
 
-# NOTE: Errors of a model field converting a value written before the field changed type
+# to_python() of a value written before the field changed type
 CONVERSION_ERRORS = (ValidationError, ValueError, TypeError)
 
-# NOTE: Attributes of the instances read from the archive (see ArchiveQuery._instances)
+# Attributes of the instances (see ArchiveQuery._instances)
 RAW_VALUES = '_parquet_archive_raw_values'
 EXTRA_COLUMNS = '_parquet_archive_extra_columns'
 
-# NOTE: Columns with the text of fields that are now a number or a boolean (see ArchiveFolder._align_types)
+# Text of the fields that are now a number or a boolean (see ArchiveFolder._align_types)
 RAW_TEXT_PREFIX = '_parquet_archive_text:'
 
-# NOTE: Text that BooleanField.to_python accepts, and the text polars writes for a boolean
+# What BooleanField.to_python accepts, and the text polars writes for a boolean
 BOOLEAN_TEXT = {
     'true': True, 'True': True, 't': True, '1': True, 'false': False, 'False': False, 'f': False, '0': False
 }
@@ -105,13 +114,11 @@ class ArchiveFolder:
         self.storage = get_storage()
         self.folder = model_folder(model)
         self.is_s3 = S3Boto3Storage is not None and isinstance(self.storage, S3Boto3Storage)
-        # NOTE: Columns of every read: files without some of them get them empty, instead of following the first file
+        # Columns of every read, empty in the files without them
         self.schema = schema
 
     def paths(self):
-        """Parquet files of the folder and of its subfolders, from newest to oldest."""
-        # NOTE: On S3 the folder does not really exist (exists is always false) and listdir of an empty prefix does
-        # not fail
+        # NOTE: On S3 exists() of a folder is always false, and listdir() of an empty one does not fail
         if not self.is_s3 and not self.storage.exists(self.folder):
             return []
 
@@ -131,9 +138,9 @@ class ArchiveFolder:
             for path in paths
         ]
 
-    def load(self):
-        """LazyFrame with every file of the folder."""
-        return self.read(self.sources(self.paths()))
+    def load(self, paths=None):
+        """LazyFrame of the files of the paths, from newest to oldest, or of every file of the folder without them."""
+        return self.read(self.sources(self.paths() if paths is None else sort_newest_first(paths)))
 
     def read_schema(self, path):
         """Columns of one file, read from its footer."""
@@ -145,14 +152,9 @@ class ArchiveFolder:
 
     def read(self, sources):
         """
-        LazyFrame of the files, with the source of each row in FILE_COLUMN.
-        Each file is read with its own column types, joined into a type that
-        fits all of them (e.g. the decimal with more digits, or text), so the
-        files written before a field changed type are still read. With a
-        schema the frame has exactly its columns, empty in the files without
-        them. On S3 polars reads straight from the bucket (the source is the
-        URL), only the parts the query needs. Other storages (e.g. in tests)
-        open the files through the Django storage.
+        LazyFrame of the files, whose column types are joined into one that fits
+        all of them (e.g. the decimal with more digits, or text). On S3 polars
+        reads from the bucket only the parts the query needs.
         """
         if not sources:
             return self._align_types(
@@ -163,8 +165,8 @@ class ArchiveFolder:
         if self.schema is None:
             return pl.concat(frames, how='diagonal_relaxed')
         schema = {**self.schema, FILE_COLUMN: pl.String}
-        # NOTE: The empty frame makes every column of the schema exist, without forcing its types on the files. It is
-        # aligned too: in a file where a datetime column has no value polars writes it without time zone
+        # NOTE: The empty frame makes every column of the schema exist without forcing its types on the files. Aligned
+        # too, since the newest file may have a datetime column without time zone
         empty = self._align_types(pl.LazyFrame(schema=schema))
         return pl.concat([empty, *frames], how='diagonal_relaxed').select(*schema, cs.starts_with(RAW_TEXT_PREFIX))
 
@@ -179,20 +181,10 @@ class ArchiveFolder:
 
     def _align_types(self, frame):
         """
-        Aligns the columns of a file to the current fields of the model, so
-        the files written before a field changed type join the newer ones in
-        the type of the field:
-        - a date column of a field that is now a DateTimeField becomes the
-          start of its day, and a datetime column of a field that is now a
-          DateField becomes its day, both in the project time zone;
-        - text in a field that is now a number or a boolean becomes that type,
-          empty where it does not convert, and is kept in a RAW_TEXT_PREFIX
-          column (see ArchiveQuery._instances);
-        - a datetime column without time zone holds UTC, like in the index
-          (see archive._stats_value): polars writes a datetime column without
-          any value in the file without time zone;
-        - columns that are no longer fields of the model become text (when
-          polars converts their type), only shown in the detail.
+        Converts the columns written before a field changed type to the current
+        one: dates and datetimes in the project time zone, any type to text, and
+        text to number or boolean, empty where it does not convert and kept in a
+        RAW_TEXT_PREFIX column. Columns that are no longer fields become text.
         """
         fields = self.model._meta.concrete_fields
         attnames = [field.attname for field in fields]
@@ -202,7 +194,7 @@ class ArchiveFolder:
         ]
         datetime_fields = [field.attname for field in fields if isinstance(field, models.DateTimeField)]
 
-        # NOTE: Only the types polars casts to text: a removed DurationField (or a list, binary...) keeps its type
+        # NOTE: polars does not cast the other types to text, e.g. the duration of a removed DurationField
         castable_to_text = cs.numeric() | cs.boolean() | cs.date() | cs.datetime() | cs.time() | cs.string()
         expressions = [(cs.exclude(*attnames, FILE_COLUMN) & castable_to_text).cast(pl.String)]
         if datetime_fields:
@@ -213,10 +205,18 @@ class ArchiveFolder:
             expressions.append((cs.by_name(date_fields, require_all=False) & cs.datetime()).map_batches(
                 _days, return_dtype=pl.Date, is_elementwise=True
             ))
-        other_fields = [attname for attname in attnames if attname not in date_fields]
+        text_fields = [field.attname for field in fields if polars_type_for_field(field) == 'String']
+        not_text = castable_to_text - cs.string()
+        expressions.append((cs.by_name(text_fields, require_all=False) & not_text).cast(pl.String))
+        other_fields = [attname for attname in attnames if attname not in (*date_fields, *text_fields)]
         if settings.USE_TZ:
+            # NOTE: polars writes a datetime column without any value in the file without time zone
             expressions.append(
                 (cs.by_name(other_fields, require_all=False) & cs.datetime(time_zone=None)).dt.replace_time_zone('UTC')
+            )
+            # NOTE: With TIME_ZONE in DATABASES the values are read, and written, in that time zone
+            expressions.append(
+                (cs.by_name(other_fields, require_all=False) & cs.datetime(time_zone='*')).dt.convert_time_zone('UTC')
             )
         for dtype, names in _number_and_boolean_fields(fields).items():
             text = cs.by_name(names, require_all=False) & cs.string()
@@ -227,23 +227,31 @@ class ArchiveFolder:
 RANGE_LOOKUPS = ('', 'exact', 'gt', 'gte', 'lt', 'lte')
 
 
+def _project_datetime(value):
+    """A datetime of a lookup in UTC, or without time zone when USE_TZ is False, like the columns."""
+    if settings.USE_TZ:
+        # NOTE: polars does not compare datetimes of different time zones
+        return (timezone.make_aware(value) if timezone.is_naive(value) else value).astimezone(dt_timezone.utc)
+    return timezone.make_naive(value, timezone.get_default_timezone()) if timezone.is_aware(value) else value
+
+
 def index_range(value):
-    """
-    Start (inclusive) and end (exclusive) of a date or datetime value, as
-    saved in ArchiveFile: a whole day for a date, a microsecond for a datetime.
-    """
+    """Start (inclusive) and end (exclusive) of a value: a whole day for a date, a microsecond for a datetime."""
     if isinstance(value, datetime):
-        low = timezone.make_aware(value) if settings.USE_TZ and timezone.is_naive(value) else value
+        low = _project_datetime(value)
         return low, low + timedelta(microseconds=1)
-    return index_value(value), index_value(value + timedelta(days=1))
+    low = index_value(value)
+    if value == date.max:
+        # NOTE: There is no next day, and the index has the midnight of the date
+        return low, low + timedelta(microseconds=1)
+    return low, index_value(value + timedelta(days=1))
 
 
 def period_bounds(field, lookups):
     """
-    Start (inclusive) and end (exclusive) of the period that the admin
-    lookups on the date field let through, as saved in ArchiveFile (see
-    index_value), or None for a bound they do not restrict. Several values
-    become the period that covers all of them.
+    Start (inclusive) and end (exclusive) of the period of the admin lookups on
+    the date field, or None for a bound they do not restrict. Several values of
+    a lookup become the period that covers all of them.
     """
     start = end = None
     for lookup, values in lookups.items():
@@ -251,18 +259,17 @@ def period_bounds(field, lookups):
         if name != field.attname or lookup_type not in RANGE_LOOKUPS:
             continue
 
-        for value in values if isinstance(values, (list, tuple)) else [values]:
-            value = field.to_python(value)
-            if value is None:
-                continue
+        values = [field.to_python(value) for value in (values if isinstance(values, (list, tuple)) else [values])]
+        ranges = [index_range(value) for value in values if value is not None]
+        if not ranges:
+            continue
 
-            low, high = index_range(value)
-            if lookup_type in ('', 'exact', 'gte', 'gt'):
-                bound = high if lookup_type == 'gt' else low
-                start = bound if start is None else min(start, bound)
-            if lookup_type in ('', 'exact', 'lt', 'lte'):
-                bound = low if lookup_type == 'lt' else high
-                end = bound if end is None else max(end, bound)
+        if lookup_type in ('', 'exact', 'gte', 'gt'):
+            bound = min(high if lookup_type == 'gt' else low for low, high in ranges)
+            start = bound if start is None else max(start, bound)
+        if lookup_type in ('', 'exact', 'lt', 'lte'):
+            bound = max(low if lookup_type == 'lt' else high for low, high in ranges)
+            end = bound if end is None else min(end, bound)
     return start, end
 
 
@@ -278,9 +285,8 @@ class FileGroup:
 
 def file_groups(files):
     """
-    Groups of the files (ArchiveFile rows, from the newest max_date), from
-    newest to oldest. Groups do not overlap, so the order of the rows follows
-    the order of the groups and a page only reads the groups it shows.
+    Groups of the files, which must come from the newest max_date. Groups do
+    not overlap, so a page only reads the ones it shows.
     """
     groups = []
     for file in files:
@@ -305,10 +311,7 @@ def _datetime_type():
 
 
 def _start_of_days(dates):
-    """
-    Start of each day of a Date series with schema.start_of_day, the same as
-    the index: Python's time zone database, which may differ from polars' one.
-    """
+    """Start of each day of a series, by the time zone database of Python like the index: polars' one may differ."""
     starts = {}
     for day in dates.drop_nulls().unique().to_list():
         start = start_of_day(day)
@@ -337,7 +340,7 @@ def _from_text(text, dtype):
 
 
 def _days(datetimes):
-    """Day of each datetime of a series in the project time zone, the same as schema.day_of."""
+    """Day of each datetime of a series in the project time zone."""
     if datetimes.dtype.time_zone is None:
         if not settings.USE_TZ:
             return datetimes.dt.date()
@@ -350,8 +353,8 @@ def _s3_storage_options(storage):
         'aws_access_key_id': storage.access_key,
         'aws_secret_access_key': storage.secret_key,
         'aws_session_token': storage.security_token,
-        # NOTE: The configured region and not the one of the boto3 client, which falls back to us-east-1: boto3
-        # follows the redirect to the bucket region and polars does not, but without a region polars asks the bucket
+        # NOTE: Not the region of the boto3 client, which falls back to us-east-1: polars does not follow the redirect
+        # to the region of the bucket, but asks the bucket when it has none
         'aws_region': storage.region_name,
         'aws_endpoint_url': storage.endpoint_url,
     }
@@ -361,17 +364,9 @@ def _s3_storage_options(storage):
 
 
 class ArchiveQuery:
-    """
-    Lazy (polars) query over the archive parquet files of a model.
+    """Lazy query over the archive files, with the part of the QuerySet interface that ChangeList and Paginator use."""
 
-    Translates the admin lookups, search and ordering into polars expressions
-    and implements the minimal QuerySet interface used by ChangeList and
-    Paginator: count(), slicing and iteration returning (unsaved) model
-    instances. Without a frame, it reads every file of the model folder.
-    """
-
-    # NOTE: Avoids the Paginator warning about unordered pagination
-    ordered = True
+    ordered = True  # The Paginator warns without it
 
     def __init__(self, model, folder=None, frame=None, columns=None):
         self.model = model
@@ -384,10 +379,7 @@ class ArchiveQuery:
         return ArchiveQuery(self.model, self.folder, frame, self.columns)
 
     def _resolve_lookup(self, lookup):
-        """
-        Resolves an admin lookup (e.g. 'customer__id__exact') to the parquet
-        column, the model field and the lookup type.
-        """
+        """Column, model field and lookup type of an admin lookup, e.g. 'customer__id__exact'."""
         parts = lookup.split(LOOKUP_SEP)
         lookup_type = 'exact'
         if len(parts) > 1 and (parts[-1] in OPERATORS or parts[-1] in TEXT_OPERATORS):
@@ -399,32 +391,35 @@ class ArchiveQuery:
         except FieldDoesNotExist:
             raise UnsupportedLookup(lookup)
 
-        # NOTE: FKs are saved by attname (e.g. customer_id), so 'customer__id' is the column itself
+        # FKs are saved by attname (customer_id), so 'customer__id' is the column itself
         is_fk = field.is_relation and getattr(field, 'concrete', False)
-        if is_fk and parts and parts[0] in (field.target_field.name, 'pk'):
-            parts.pop(0)
+        if is_fk and parts:
+            target = field.target_field
+            if parts[0] == target.name or parts[0] == 'pk' and target.primary_key:
+                parts.pop(0)
 
         if parts or not getattr(field, 'concrete', False) or field.attname not in self.columns:
+            raise UnsupportedLookup(lookup)
+        if lookup_type in TEXT_OPERATORS and self.columns[field.attname] == pl.Duration:
+            # NOTE: polars does not convert a duration to text
             raise UnsupportedLookup(lookup)
         return field.attname, field, lookup_type
 
     def _to_column_value(self, column, field, value):
-        value = field.to_python(value)
+        value = _value_field(field).to_python(value)
         if value is None:
             return None
 
         column_type = self.columns[column]
         if column_type == pl.String:
             return str(value)
-        if isinstance(column_type, pl.Date) and isinstance(value, datetime):
-            return timezone.localtime(value).date() if timezone.is_aware(value) else value.date()
-        if isinstance(column_type, pl.Datetime) and isinstance(value, date):
-            if not isinstance(value, datetime):
-                value = datetime(value.year, value.month, value.day)
-            if column_type.time_zone is None and timezone.is_aware(value):
-                return value.astimezone(dt_timezone.utc).replace(tzinfo=None)
-            if column_type.time_zone is not None and timezone.is_naive(value):
-                return timezone.make_aware(value)
+        if isinstance(value, datetime):
+            return _project_datetime(value)
+        if isinstance(value, (int, Decimal)):
+            _sign, digits, exponent = Decimal(value).as_tuple()
+            if max(len(digits), len(digits) + exponent, -exponent) > MAX_DECIMAL_DIGITS:
+                # NOTE: polars panics on it instead of raising an error
+                raise ValueError(f'Number with more than {MAX_DECIMAL_DIGITS} digits: {value}')
         return value
 
     def _condition(self, column, field, lookup_type, value):
@@ -434,19 +429,14 @@ class ArchiveQuery:
             if ignore_case:
                 expression, value = expression.str.to_lowercase(), value.lower()
             return function(expression, value)
-        if lookup_type == 'isnull':
-            return OPERATORS[lookup_type](pl.col(column), value)
         if lookup_type == 'in':
             value = [self._to_column_value(column, field, item) for item in value]
-        else:
+        elif lookup_type != 'isnull':
             value = self._to_column_value(column, field, value)
         return OPERATORS[lookup_type](pl.col(column), value)
 
     def apply_lookups(self, params):
-        """
-        Applies lookups in the admin format: {lookup: [values]}. Values of the
-        same lookup are combined with OR and the lookups with each other with AND.
-        """
+        """Filters by {lookup: [values]}, with OR between the values and AND between the lookups."""
         conditions = []
         for lookup, values in params.items():
             if not isinstance(values, (list, tuple)):
@@ -455,6 +445,10 @@ class ArchiveQuery:
                 continue
 
             column, field, lookup_type = self._resolve_lookup(lookup)
+            if lookup_type == 'in' and (isinstance(values[0], str) or not isinstance(values[0], Iterable)):
+                # NOTE: The filters of Django have a list of lists here, and multi-select filters of other packages the
+                # list of the values
+                values = [values]
             conditions.append(reduce(operator.or_, (
                 self._condition(column, field, lookup_type, value) for value in values
             )))
@@ -464,10 +458,7 @@ class ArchiveQuery:
         return self._new(self.frame.filter(*conditions))
 
     def search(self, search_fields, term):
-        """
-        Search in the same format as ModelAdmin.get_search_results. Returns the
-        query and the search fields ignored because they are not in the archive.
-        """
+        """Same as ModelAdmin.get_search_results, but returns the query and the search fields not in the archive."""
         if not search_fields or not term:
             return self, []
 
@@ -490,13 +481,18 @@ class ArchiveQuery:
         for bit in smart_split(term):
             if bit.startswith(('"', "'")) and bit[0] == bit[-1]:
                 bit = unescape_string_literal(bit)
-            conditions.append(reduce(operator.or_, (
-                self._condition(column, field, lookup_type, bit) for column, field, lookup_type in lookups
-            )))
+            matches = []
+            for column, field, lookup_type in lookups:
+                try:
+                    matches.append(self._condition(column, field, lookup_type, bit))
+                except (*CONVERSION_ERRORS, OverflowError):
+                    # NOTE: Like in the ModelAdmin, a term that the field does not convert matches no row by it
+                    continue
+            conditions.append(reduce(operator.or_, matches, pl.lit(False)))
         return self._new(self.frame.filter(*conditions)), ignored
 
     def sort(self, ordering):
-        """Sorts by the fields that exist in the archive, ignoring expressions and relations."""
+        """Sorts by the columns of the archive, ignoring expressions and relations."""
         columns, descending = [], []
         for item in ordering:
             if not isinstance(item, str):
@@ -512,24 +508,24 @@ class ArchiveQuery:
 
         if not columns:
             return self
-        # NOTE: Same as postgres: nulls last in ascending order and first in descending order
+        # Nulls like PostgreSQL: last in ascending order and first in descending order
         return self._new(self.frame.sort(columns, descending=descending, nulls_last=[not d for d in descending]))
 
     @staticmethod
     def _from_parquet_value(field, value):
         if value is None:
             return None
+        field = _value_field(field)
         if field.get_internal_type() == 'JSONField':
-            return json.loads(value)
+            return json.loads(value, cls=field.decoder)
         return field.to_python(value)
 
     def _field_value(self, field, row):
-        """Value of the field in the row, and the value as it is in the file when the field no longer converts it."""
-        # NOTE: Fields outside the archive stay None, otherwise the model would fill in the default
+        """Value of the field, and the value as it is in the file when the field no longer converts it."""
+        # NOTE: None for a field outside the archive, otherwise the model would fill in the default
         value = row.get(field.attname)
         text = row.get(RAW_TEXT_PREFIX + field.attname)
         if value is None and text is not None:
-            # NOTE: Text that did not convert to the current type of the field (see ArchiveFolder._align_types)
             return None, text
         try:
             return self._from_parquet_value(field, value), None
@@ -538,11 +534,9 @@ class ArchiveQuery:
 
     def _instances(self, data_frame):
         """
-        Unsaved model instances of the rows. A value the model field no
-        longer converts (written before the field changed type) is kept as it
-        is in the file, in RAW_VALUES and in the field itself, except for
-        relations (it would be looked up in the related table). Columns that
-        are not fields of the model are in EXTRA_COLUMNS.
+        Unsaved instances of the rows. A value the field no longer converts is
+        kept as it is in the file, in RAW_VALUES and in the field, except in a
+        relation, where it would be looked up in the related table.
         """
         fields = self.model._meta.concrete_fields
         attnames = {field.attname for field in fields}
@@ -583,16 +577,16 @@ class ArchiveQuery:
         start = index.start or 0
         length = None if index.stop is None else index.stop - start
         pk = self.model._meta.pk.attname
-        if pk not in self.columns or FILE_COLUMN not in self.columns:
+        if pk not in self.columns:
             return self._instances(self.frame.slice(start, length).collect(engine='streaming'))
 
-        # NOTE: Sorting with every column would load the whole period into memory, so the page is picked
-        # with only the pk and the file of each row, and the full rows come only from the page's files
+        # NOTE: Sorting with every column would load the whole period into memory, so the page is picked with only the
+        # pk and the file of each row
         keys = self.frame.select(pk, FILE_COLUMN).slice(start, length).collect(engine='streaming')
         if keys.is_empty():
             return []
         sources = sort_newest_first(keys[FILE_COLUMN].unique())
-        # NOTE: The page reads fewer files, so the type of the primary key may be narrower than in the first step
+        # NOTE: The page reads fewer files, whose type of the primary key may be narrower than the one of keys
         rows = (
             self.folder.read(sources)
             .with_columns(pl.col(pk).cast(keys.schema[pk]))
@@ -602,22 +596,17 @@ class ArchiveQuery:
         return self._instances(keys.join(rows, on=[pk, FILE_COLUMN], how='left', maintain_order='left'))
 
     def _clone(self):
-        # NOTE: ChangeList uses _clone() to show every result at once
+        # ChangeList calls it to show every result at once
         return list(self)
 
 
 class IndexedQuery:
-    """Archive rows sorted by the index field, read only from the groups of files (file_groups) of each page."""
+    """Rows sorted by the index field, read only from the groups of files (file_groups) of each page."""
 
     ordered = True
 
     def __init__(self, model, folder, files, period=(None, None), lookups=None, ordering=()):
-        """
-        Counts the groups inside the period by the rows saved in the index
-        and reads only those on its edges. The lookups must be on the index
-        field alone and the ordering must start with it. Implements the same
-        minimal QuerySet interface as ArchiveQuery.
-        """
+        """The lookups must be on the index field alone, and the ordering must start with it."""
         self.model = model
         self.folder = folder
         self.period = period
@@ -629,19 +618,18 @@ class IndexedQuery:
         self._counts = None
 
     def _query(self, group):
-        sources = sort_newest_first(self.folder.sources(file.path for file in group.files))
-        # NOTE: The lookups take the types of the files of the group, which may differ from the newest file's
-        query = ArchiveQuery(self.model, self.folder, self.folder.read(sources))
+        # NOTE: A query per group, since the types of its files may differ from the ones of the newest file
+        query = ArchiveQuery(self.model, self.folder, self.folder.load(file.path for file in group.files))
         return query.apply_lookups(self.lookups).sort(self.ordering)
 
-    def _is_inside_the_period(self, group):
+    def _is_inside_period(self, group):
         start, end = self.period
         return (start is None or group.min_date >= start) and (end is None or group.max_date < end)
 
     def _group_counts(self):
         if self._counts is None:
             self._counts = [
-                group.rows if self._is_inside_the_period(group) else self._query(group).count()
+                group.rows if self._is_inside_period(group) else self._query(group).count()
                 for group in self.groups
             ]
         return self._counts
@@ -671,5 +659,4 @@ class IndexedQuery:
         return rows
 
     def _clone(self):
-        # NOTE: ChangeList uses _clone() to show every result at once
         return list(self)

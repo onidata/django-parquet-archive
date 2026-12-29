@@ -156,14 +156,15 @@ class ArchivePolicyFormTest(TestCase):
         self.assertTrue(form.is_valid(), form.errors)
         self.assertEqual(form.save().model_problems(), [])
 
-    def test_editing_keeps_saved_date_field_and_ordering_outside_the_choices(self):
+    def test_editing_keeps_saved_date_field_ordering_and_unit_outside_the_choices(self):
         policy = create_policy(config={
             **API_REQUEST_CONFIG,
-            'filter': {'fields': ['retry_of__customer__registered_at'], 'keep_for': 1, 'unit': 'years'},
+            'filter': {'fields': ['retry_of__customer__registered_at'], 'keep_for': 8, 'unit': 'weeks'},
             'ordering': ['requested_at', '-status_code'],
         })
 
         form = ArchivePolicyForm(instance=policy)
 
+        self.assertEqual(self._choices(form, 'unit'), ['days', 'months', 'years', 'weeks'])
         self.assertIn('retry_of__customer__registered_at', self._choices(form, 'date_fields'))
         self.assertIn('requested_at,-status_code', self._choices(form, 'ordering'))

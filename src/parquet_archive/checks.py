@@ -1,5 +1,11 @@
+from django.apps import apps
+from django.conf import settings
 from django.core.checks import Error, Info, Tags, Warning, register
 from django.db import DatabaseError, transaction
+
+from parquet_archive.models import (
+    BLOCKING_RELATIONS, WILDCARD_IGNORED_COLUMNS, ArchivePolicy, spec_format_problems, spec_problems
+)
 
 
 HINT = (
@@ -17,45 +23,32 @@ RELATIONS_HINT = (
     'child of a multi-table inheritance) or deactivate the policy. Changing the relation to on_delete=SET_NULL does '
     'not fix it either: the related rows would lose the link to the archived rows, with no record of it.'
 )
-WILDCARD_IGNORED_COLUMNS = (
-    'ignore_db_columns in PARQUET_ARCHIVE_COLUMNS["*"] would delete the values of those columns in every archived '
-    'table without archiving them, declare it in the column spec of each model'
-)
 
 
 def problem_hint(problem):
-    """What fixes a problem of ArchivePolicy.model_problems."""
-    from parquet_archive.models import BLOCKING_RELATIONS
-
     return RELATIONS_HINT if problem.startswith(BLOCKING_RELATIONS) else HINT
 
 
 @register(Tags.database)
 def check_archive_policies(app_configs=None, databases=None, **kwargs):
-    """
-    Active archive policies that no longer match their models (see
-    ArchivePolicy.model_problems), whose tables are not archived, and an
-    info for the ones whose model was removed, which the archive skips. As a
-    database check it runs in migrate, before the migrations, in the test
-    runner and in check --database. It only warns: an error would stop
-    migrate.
-    """
-    from parquet_archive.models import ArchivePolicy
-
+    """Active policies that the archive does not run. Only warnings, since an error would stop the migrate."""
     labels = None if app_configs is None else {app_config.label for app_config in app_configs}
     warnings = []
     for database in databases or []:
         try:
-            # NOTE: The savepoint keeps a transaction around the check usable on PostgreSQL after the error
+            # NOTE: The savepoint keeps an outer transaction usable on PostgreSQL after the error
             with transaction.atomic(using=database):
+                # NOTE: Only these columns, or the policy table of an older version, which has fewer, would look missing
                 policies = list(
-                    ArchivePolicy.objects.using(database).filter(active=True).select_related('content_type')
+                    ArchivePolicy.objects.using(database).filter(active=True).select_related('content_type').only(
+                        'config', 'content_type__app_label', 'content_type__model'
+                    )
                 )
         except DatabaseError:
-            # NOTE: Before the first migrate, or in a database without the app, the table does not exist
+            # Before the first migrate, or in a database without the app
             continue
         for policy in policies:
-            # NOTE: check <app_label> only checks the policies of the models of those apps
+            # The app of the model, and not parquet_archive
             if labels is not None and policy.content_type.app_label not in labels:
                 continue
             if policy.content_type.model_class() is None:
@@ -66,7 +59,7 @@ def check_archive_policies(app_configs=None, databases=None, **kwargs):
                 continue
             try:
                 problems = policy.model_problems()
-            # NOTE: e.g. a configuration created by a migration without a key
+            # e.g. a configuration created by a migration without a key
             except Exception as error:
                 problems = [f'its configuration could not be read ({type(error).__name__}: {error})']
             warnings += [
@@ -81,18 +74,6 @@ def check_archive_policies(app_configs=None, databases=None, **kwargs):
 
 @register()
 def check_column_specs(app_configs=None, **kwargs):
-    """
-    Column specs of PARQUET_ARCHIVE_COLUMNS that are malformed (see
-    spec_format_problems) or do not match their models (see spec_problems).
-    It runs in every command with checks (makemigrations, migrate, the test
-    runner), so a field added, renamed or removed without updating the spec
-    stops there, before any deploy.
-    """
-    from django.apps import apps
-    from django.conf import settings
-
-    from parquet_archive.models import spec_format_problems, spec_problems
-
     specs = getattr(settings, 'PARQUET_ARCHIVE_COLUMNS', {})
     if not isinstance(specs, dict):
         return [Error(
@@ -118,8 +99,7 @@ def check_column_specs(app_configs=None, **kwargs):
         if label == '*':
             if spec.get('ignore_db_columns'):
                 errors.append(Error(f'{WILDCARD_IGNORED_COLUMNS}.', id='parquet_archive.E004'))
-            # NOTE: Django only takes a field named id as the primary key. One with another name in the exclude of '*'
-            # stops the policy of its model (see spec_problems)
+            # Django only takes a field named id as the primary key, and one with another name stops its policy
             if 'id' in spec.get('exclude', []):
                 errors.append(Error(
                     'The column spec of * excludes id, the primary key of every model with a field of that name, which '
@@ -131,9 +111,8 @@ def check_column_specs(app_configs=None, **kwargs):
             model = apps.get_model(label)
         except (LookupError, ValueError):
             app_label = label.split('.')[0]
-            # NOTE: Settings shared by projects (or clients) may name models of apps that only some of them install, and
-            # an error would stop the migrate of the others. A model missing from an installed app is still an error,
-            # and so is an installed app written with other capitals, which the archive would not find
+            # NOTE: Settings shared by projects may name apps that only some of them install, and an error would stop
+            # the migrate of the others. An installed app written with other capitals is still an error
             installed = {config.label.lower() for config in apps.get_app_configs()}
             if label.count('.') == 1 and app_label.lower() not in installed:
                 errors.append(Warning(
@@ -144,7 +123,7 @@ def check_column_specs(app_configs=None, **kwargs):
             else:
                 errors.append(Error(f'{label} in PARQUET_ARCHIVE_COLUMNS is not a model.', id='parquet_archive.E002'))
             continue
-        # NOTE: apps.get_model ignores the case of the model name, get_column_spec does not and would skip the spec
+        # NOTE: apps.get_model ignores the case of the model name, and get_column_spec does not
         found = f'{model._meta.app_label}.{model._meta.model_name}'
         if label != found:
             errors.append(Error(

@@ -7,17 +7,19 @@ from parameterized import parameterized
 
 import polars as pl
 
+from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
 from django.core.checks import run_checks
 from django.core.management import call_command
 from django.core.management.base import SystemCheckError
-from django.db import connection
+from django.db import connection, models
 from django.test import TestCase, override_settings
+from django.test.utils import isolate_apps
 from django.utils import timezone
 
 from parquet_archive.archive import ArchiveError, archive_tables
 from parquet_archive.conf import get_storage
-from parquet_archive.models import ArchivePolicy, table_columns
+from parquet_archive.models import ArchivePolicy, spec_problems, table_columns
 from parquet_archive.query import ArchiveFolder
 from tests.base import SAVED_COLUMNS, ArchiveStorageMixin, create_policy
 from tests.example.models import ApiRequest, Delivery
@@ -42,7 +44,7 @@ class CodeSpecTest(ArchiveStorageMixin, TestCase):
     def _add_column(self, table, column):
         with connection.cursor() as cursor:
             if connection.vendor == 'postgresql':
-                # NOTE: PostgreSQL refuses ALTER TABLE with the deferred foreign key checks of the rows of the test
+                # PostgreSQL refuses ALTER TABLE with the deferred foreign key checks of the rows of the test
                 cursor.execute('SET CONSTRAINTS ALL IMMEDIATE')
             cursor.execute(f'ALTER TABLE {table} ADD COLUMN {column} varchar(20)')
 
@@ -105,6 +107,34 @@ class CodeSpecTest(ArchiveStorageMixin, TestCase):
             ids = sorted(error.id for error in errors)
 
         self.assertEqual(ids, ['parquet_archive.E002', 'parquet_archive.E003'])
+
+    def test_every_entry_and_name_with_a_problem_is_in_the_check(self):
+        spec = {
+            1: {},
+            'example.order': '__all__',
+            '*': {'exclude': ['id']},
+            'apirequest': {},
+            'other.request': {},
+            'example.Payment': {},
+            'example.delivery': {'exclude': ['event_ptr_id']},
+            'example.apirequest': {'fields': ['id', 'nope'], 'exclude': ['external_code']},
+        }
+        with self.settings(PARQUET_ARCHIVE_COLUMNS=spec):
+            errors = [error for error in run_checks() if error.id.startswith('parquet_archive.')]
+
+        self.assertEqual([error.id.removeprefix('parquet_archive.') for error in errors[:7]], [
+            'E005', 'E005', 'E003', 'E002', 'W002', 'E002', 'E003',
+        ])
+        self.assertIn('event_ptr_id is the primary key', errors[6].msg)
+        self.assertIn('nope in the column spec is not a field of the model', errors[7].msg)
+        self.assertIn('requested_at is neither in fields nor in exclude', errors[8].msg)
+
+    def test_project_without_the_setting(self):
+        with self.settings():
+            del settings.PARQUET_ARCHIVE_COLUMNS
+            errors = [error for error in run_checks() if error.id.startswith('parquet_archive.')]
+
+        self.assertEqual(errors, [])
 
     def test_app_not_installed_is_a_warning_so_the_migrate_of_the_clients_without_the_app_runs(self):
         spec = {'personalizations.legacyrequest': {'fields': '__all__', 'exclude': ['document']}}
@@ -232,7 +262,11 @@ class CodeSpecTest(ArchiveStorageMixin, TestCase):
             archive_tables()
 
         self.assertTrue(ApiRequest.objects.exists())
-        self.assertIn('legacy_note', '\n'.join(logs.output))
+        self.assertIn(
+            'its table has columns that are not in the model (legacy_note), whose values would be deleted without '
+            'being archived',
+            '\n'.join(logs.output)
+        )
 
     def test_ignored_column_not_in_the_model_is_archived_without_it(self):
         self._add_column('example_apirequest', 'legacy_note')
@@ -246,15 +280,6 @@ class CodeSpecTest(ArchiveStorageMixin, TestCase):
             archive_tables()
 
         self.assertFalse(ApiRequest.objects.exists())
-
-    def test_column_not_in_the_model_is_a_problem_of_the_policy(self):
-        self._add_column('example_apirequest', 'legacy_note')
-
-        with self.settings(PARQUET_ARCHIVE_COLUMNS=ALL):
-            self.assertEqual(self.policy.model_problems(), [
-                'its table has columns that are not in the model (legacy_note), whose values would be deleted without '
-                'being archived'
-            ])
 
     def test_table_of_another_schema(self):
         table = 'public"."example_apirequest' if connection.vendor == 'postgresql' else 'main"."example_apirequest'
@@ -286,6 +311,12 @@ class CodeSpecTest(ArchiveStorageMixin, TestCase):
         self.assertIn(f'not in the model ({column})', '\n'.join(logs.output))
 
     @override_settings(PARQUET_ARCHIVE_COLUMNS=SAVED_COLUMNS)
+    def test_columns_of_the_table_and_of_its_parent(self):
+        self.assertEqual(sorted(table_columns(Delivery)), [
+            ('example_delivery', 'address'), ('example_delivery', 'event_ptr_id'), ('example_event', 'happened_at'),
+            ('example_event', 'id'),
+        ])
+
     def test_saved_column_that_left_the_model_but_not_the_table_stops_the_policy(self):
         self._add_column('example_apirequest', 'gone_note')
         self.policy.config['schema'] = {**self.policy.config['schema'], 'headers': 'Json', 'duration': 'Duration'}
@@ -319,8 +350,10 @@ class CodeSpecTest(ArchiveStorageMixin, TestCase):
         self.policy.config['schema']['gone_note'] = 'String'
         self.policy.save()
 
-        archive_tables()
+        with self.assertLogs('parquet_archive.archive', level='INFO') as logs:
+            archive_tables()
 
+        self.assertIn('skips the saved fields that left the model and table: gone_note.', logs.output[1])
         self.assertNotIn('gone_note', self._archived_columns())
         self.assertFalse(ApiRequest.objects.filter(pk=self.old.pk).exists())
 
@@ -345,8 +378,14 @@ class CodeSpecTest(ArchiveStorageMixin, TestCase):
     def test_filter_and_ordering_that_are_not_fields_fail_the_check(self):
         spec = {
             'fields': '__all__', 'exclude': ['external_code'],
-            'filter': ['requested_at', 'customer__registered_at', 'gone_at', 'status_code', 'customer__gone_at'],
-            'ordering': ['-gone_at', '?', 'customer_id', '-customer__name', 'customer__gone'],
+            'filter': [
+                'requested_at', 'requested_at__date', 'customer__registered_at', 'gone_at', 'status_code',
+                'customer__gone_at', 'requested_at__time',
+            ],
+            'ordering': [
+                '-gone_at', '?', 'customer_id', '-customer__name', 'customer__gone', 'requested_at__year', 'headers__a',
+                'url__nope',
+            ],
         }
 
         errors = self._spec_errors({'example.apirequest': spec})
@@ -356,8 +395,10 @@ class CodeSpecTest(ArchiveStorageMixin, TestCase):
             f'{prefix}gone_at in the filter of the column spec is not a date field of the model.',
             f'{prefix}status_code in the filter of the column spec is not a date field of the model.',
             f'{prefix}customer__gone_at in the filter of the column spec is not a date field of the model.',
+            f'{prefix}requested_at__time in the filter of the column spec is not a date field of the model.',
             f'{prefix}-gone_at in the ordering of the column spec is not a field of the model.',
             f'{prefix}customer__gone in the ordering of the column spec is not a field of the model.',
+            f'{prefix}url__nope in the ordering of the column spec is not a field of the model.',
         ])
 
     def test_filter_and_ordering_that_repeat_the_rows_fail_the_check(self):
@@ -372,6 +413,29 @@ class CodeSpecTest(ArchiveStorageMixin, TestCase):
         self.assertEqual(self._spec_errors({'example.apirequest': spec}), [
             f'{prefix}retries__requested_at in the filter of the column spec {suffix}',
             f'{prefix}-customer__requests__requested_at in the ordering of the column spec {suffix}',
+        ])
+
+    def test_field_in_fields_and_in_exclude_fails_the_check(self):
+        columns = [column for column in ALL_COLUMNS if column != 'customer_id']
+        spec = {'fields': [*columns, 'customer'], 'exclude': ['external_code', 'customer_id']}
+
+        self.assertEqual(self._spec_errors({'example.apirequest': spec}), [
+            'The column spec of example.apirequest does not match the model: customer_id is both in fields and in '
+            'exclude of the column spec.'
+        ])
+
+    @isolate_apps('tests.example')
+    def test_part_of_a_composite_primary_key_cannot_be_excluded(self):
+        class Seat(models.Model):
+            pk = models.CompositePrimaryKey('row', 'number')
+            row = models.IntegerField()
+            number = models.IntegerField()
+
+            class Meta:
+                app_label = 'example'
+
+        self.assertEqual(spec_problems(Seat, {'exclude': ['number']}), [
+            'number is the primary key, which the archive always saves, and cannot be excluded'
         ])
 
     def test_empty_filter_fails_the_check(self):

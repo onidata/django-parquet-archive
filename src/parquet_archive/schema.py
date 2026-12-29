@@ -7,7 +7,7 @@ import polars as pl
 
 from django.conf import settings
 from django.contrib.contenttypes.fields import GenericRelation
-from django.core.exceptions import FieldDoesNotExist
+from django.core.exceptions import FieldDoesNotExist, FieldError
 from django.db import models
 from django.db.models.constants import LOOKUP_SEP
 from django.utils import timezone
@@ -22,11 +22,12 @@ POLARS_TYPES = {
     'Date': pl.Date,
     'Datetime': pl.Datetime,
     'Duration': pl.Duration(time_unit='us'),
-    # NOTE: JSON is written as text
     'Json': pl.String,
 }
 
 DECIMAL_TYPE_REGEX = re.compile(r'^Decimal\((?P<precision>\d+),\s*(?P<scale>\d+)\)$')
+
+MAX_DECIMAL_DIGITS = 38
 
 POLARS_TYPE_BY_FIELD = {
     'CharField': 'String',
@@ -49,18 +50,15 @@ POLARS_TYPE_BY_FIELD = {
     'DateField': 'Date',
     'DateTimeField': 'Datetime',
     'DurationField': 'Duration',
-    'JSONField': 'Json',
 }
 
-# NOTE: Every Int64 has exactly one text, and polars refuses an int (read from a column that is still an integer) in
-# a String column, so it never changes in silence
+# An integer has only one text, and polars refuses an int in a String column instead of changing it
 WIDENING_TYPES = {('Date', 'Datetime'), ('Int64', 'String')}
 
 DATE_FIELD_TYPES = ('DateField', 'DateTimeField')
 
 BLOCKING_ON_DELETE = (models.CASCADE, models.PROTECT, models.RESTRICT)
-if hasattr(models, 'DB_CASCADE'):
-    # NOTE: Django 6.1 cascades in the database, and its on_delete does nothing in the collector
+if hasattr(models, 'DB_CASCADE'):  # Django 6.1
     BLOCKING_ON_DELETE += (models.DB_CASCADE,)
 
 
@@ -68,15 +66,13 @@ TIMESTAMPED_FILE_REGEX = re.compile(r'^\d{8}T\d{6}_')
 
 
 def model_folder(model):
-    """Folder of the model's parquet files in the storage: the class name in lowercase."""
     return model.__name__.lower()
 
 
 def day_of(value):
-    """Day of a DateField or DateTimeField value, in the project time zone (TIME_ZONE)."""
+    """Day of a date or datetime, in the project time zone."""
     if isinstance(value, datetime):
-        # NOTE: The default time zone and not the one active in the request, otherwise the days of the date filter
-        # would change with the user's time zone
+        # NOTE: Not the time zone active in the request, which would change the days of the date filter for each user
         return timezone.localdate(value, timezone.get_default_timezone()) if timezone.is_aware(value) else value.date()
     return value
 
@@ -88,26 +84,18 @@ def start_of_day(day):
 
 
 def index_value(value):
-    """
-    Value of the index field as saved in ArchiveFile, which only has
-    datetimes: a date becomes its midnight in the project time zone.
-    """
+    """Value as saved in ArchiveFile, which only has datetimes: a date becomes its midnight."""
     if value is None or isinstance(value, datetime):
         return value
     return start_of_day(value)
 
 
 def new_parquet_path(folder):
-    """Path of a new parquet file, with the (UTC) timestamp at the start of the name."""
     return f'{folder}/{datetime.now(dt_timezone.utc):%Y%m%dT%H%M%S}_{uuid4()}.parquet'
 
 
 def sort_newest_first(files):
-    """
-    Timestamped files from newest to oldest, followed by files without a
-    timestamp in the name, by file name and regardless of the day subfolder.
-    The admin lists the columns of the first one, the newest.
-    """
+    """Files by the timestamp in the name, whatever the subfolder, and then the ones without it."""
     files = sorted(files, key=posixpath.basename)
     timestamped = [file for file in reversed(files) if TIMESTAMPED_FILE_REGEX.match(posixpath.basename(file))]
     others = [file for file in files if not TIMESTAMPED_FILE_REGEX.match(posixpath.basename(file))]
@@ -115,28 +103,16 @@ def sort_newest_first(files):
 
 
 def to_polars_schema(schema):
-    """
-    Converts the schema saved in the archive policy ({'field': 'String'}) to
-    polars types. Decimals are saved as 'Decimal(precision,scale)'.
-    """
     return {field: _to_polars_type(type_name) for field, type_name in schema.items()}
 
 
 def compact_type(type_name):
-    """Polars type name without spaces: a policy created by a migration may have 'Decimal(14, 2)'."""
+    """Type name without spaces: a policy created by a migration may have 'Decimal(14, 2)'."""
     return type_name.replace(' ', '')
 
 
 def widens(saved, current):
-    """
-    Whether the current type of a column keeps every value of its saved type,
-    so the archive follows it without a new save: the same type, a decimal
-    with no fewer integer digits nor places, a date as a datetime (its
-    midnight) or an integer as text. Any other change (e.g. a decimal with
-    fewer places, Datetime -> Date, Float64 -> Int64, into or out of Json)
-    could cut the values, even before the write guard sees them: Django's
-    converters of SQLite and Oracle change them when reading.
-    """
+    """Whether the current type of a column keeps every value of its saved type."""
     saved, current = compact_type(saved), compact_type(current)
     saved_decimal, current_decimal = DECIMAL_TYPE_REGEX.match(saved), DECIMAL_TYPE_REGEX.match(current)
     if saved_decimal and current_decimal:
@@ -156,32 +132,27 @@ def _to_polars_type(type_name):
 
 
 def polars_type_for_field(field):
-    """
-    Name of the polars type for a concrete model field, or None when it is not
-    supported. ForeignKeys use the type of the target primary key and JSON
-    becomes text. Other fields with from_db_value (encrypted fields, custom
-    value objects...) are not supported because values() returns Python
-    objects polars cannot write (and encrypted values would be archived
-    decrypted).
-    """
+    """Type name of a concrete field, or None when the archive does not support it."""
     if field.is_relation:
         return polars_type_for_field(field.target_field)
+    if isinstance(field, models.GeneratedField):
+        return polars_type_for_field(field.output_field)
 
     internal_type = field.get_internal_type()
     if internal_type == 'JSONField':
         return 'Json'
     if hasattr(field, 'from_db_value'):
+        # NOTE: values() returns the Python object, and an encrypted field would be archived decrypted
         return None
     if internal_type == 'DecimalField':
+        if not field.max_digits or field.max_digits > MAX_DECIMAL_DIGITS:
+            return None
         return f'Decimal({field.max_digits},{field.decimal_places})'
     return POLARS_TYPE_BY_FIELD.get(internal_type)
 
 
 def date_field_paths(model):
-    """
-    Date fields of the model and of its direct FKs (e.g. order__cancelled_at),
-    as (path, description) pairs for the archive filter choices.
-    """
+    """(path, description) of the date fields of the model and of its direct FKs, e.g. order__cancelled_at."""
     paths = []
     for field in model._meta.concrete_fields:
         if field.is_relation:
@@ -197,10 +168,9 @@ def date_field_paths(model):
 
 def field_of_path(model, path):
     """
-    Field that a lookup path of the model ends at (e.g. order__cancelled_at,
-    customer_id or pk), or None when one of its fields no longer exists. What
-    follows the first field that is not a relation is a transform or a JSON
-    key (e.g. requested_at__date), and is not checked.
+    Field of a lookup path (e.g. order__cancelled_at, customer_id or pk), or
+    None when it no longer exists. What follows a field that is not a relation
+    is a transform or a JSON key (e.g. requested_at__date), and is not checked.
     """
     opts, field = model._meta, None
     for name in path.split(LOOKUP_SEP):
@@ -214,28 +184,54 @@ def field_of_path(model, path):
     return field
 
 
-def repeats_rows(model, path):
-    """Whether a lookup path of the model goes through a relation with many rows, whose join repeats its rows."""
+def type_of_path(model, path):
+    """
+    Field with the type of a lookup path of the model in a query, after its
+    transforms (e.g. a TimeField for requested_at__time), or None when Django
+    does not resolve it.
+    """
+    try:
+        return models.F(path).resolve_expression(models.QuerySet(model).query).output_field
+    except FieldError:
+        return None
+
+
+def is_date_path(model, path):
+    field = type_of_path(model, path)
+    return field is not None and field.get_internal_type() in DATE_FIELD_TYPES
+
+
+def _relations_of_path(model, path):
     opts = model._meta
     for name in path.split(LOOKUP_SEP):
         try:
             field = opts.pk if name == 'pk' else opts.get_field(name)
         except FieldDoesNotExist:
-            return False
+            return
         if field.related_model is None:
-            return False
-        if field.one_to_many or field.many_to_many:
-            return True
+            return
+        yield field
         opts = field.related_model._meta
-    return False
+
+
+def repeats_rows(model, path):
+    """Whether a lookup path goes through a relation with many rows, whose join repeats the rows of the model."""
+    return any(field.one_to_many or field.many_to_many for field in _relations_of_path(model, path))
+
+
+def reads_own_table(model, path):
+    """Whether a lookup path goes through a relation back to the table of the model, e.g. parent__created_at."""
+    tables = {parent._meta.concrete_model for parent in (model, *model._meta.get_parent_list())}
+    return any(
+        field.related_model._meta.concrete_model in tables and not getattr(field.remote_field, 'parent_link', False)
+        for field in _relations_of_path(model, path)
+    )
 
 
 def relations_blocking_delete(model):
     """
-    Relations that make it unsafe to delete the model's rows after archiving them:
-    - FKs from other models with CASCADE or DB_CASCADE: would delete rows that are not archived;
-    - FKs with PROTECT/RESTRICT: the delete would fail after the parquet files were written;
-    - ManyToMany and GenericRelation: the related rows would be deleted along with them.
+    Relations whose rows would be deleted without being archived, or that would
+    make the delete fail after the files were written.
     """
     relations = []
     for field in model._meta.get_fields(include_hidden=True):
@@ -244,7 +240,7 @@ def relations_blocking_delete(model):
                 _('%(model)s (relation %(field)s)') % {'model': field.related_model._meta.label, 'field': field.name}
             )
         elif field.auto_created and not field.concrete:
-            # NOTE: FKs of ManyToMany through tables are already listed as a relation above
+            # The through table of a ManyToMany, already listed above
             if field.related_model._meta.auto_created:
                 continue
             # NOTE: django-polymorphic wraps on_delete in a PolymorphicGuard

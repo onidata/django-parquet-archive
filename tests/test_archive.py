@@ -1,4 +1,3 @@
-import io
 import json
 import posixpath
 from datetime import date, datetime, timedelta, timezone as dt_timezone
@@ -18,8 +17,10 @@ from parameterized import parameterized
 
 from django.contrib.contenttypes.models import ContentType
 from django.core.files.base import ContentFile
-from django.db import connection
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.core.files.storage import InMemoryStorage
+from django.db import IntegrityError, OperationalError, connection, transaction
+from django.db.models.signals import post_delete
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
@@ -30,7 +31,9 @@ from parquet_archive.models import ArchiveFile, ArchivePolicy
 from parquet_archive.query import ArchiveFolder
 from parquet_archive.schema import TIMESTAMPED_FILE_REGEX
 from parquet_archive.tasks import archive_tables_task, index_files_task
-from tests.base import API_REQUEST_CONFIG, SAVED_COLUMNS, ArchiveStorageMixin, create_policy
+from tests.base import (
+    API_REQUEST_CONFIG, PAYMENT_CONFIG, SAVED_COLUMNS, ArchiveStorageMixin, create_policy, save_parquet
+)
 from tests.example.models import ApiRequest, Attachment, Customer, Delivery, Event, Order, Payment, Tag
 
 
@@ -60,12 +63,7 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         return files, pl.concat(frames)
 
     def test_policy_that_fails_does_not_stop_the_others(self):
-        create_policy(Payment, config={
-            'rows_per_file': 10,
-            'filter': {'fields': ['gone_on'], 'keep_for': 1, 'unit': 'days'},
-            'ordering': ['-paid_on'],
-            'schema': {'id': 'Int64', 'paid_on': 'Date', 'description': 'String'},
-        })
+        create_policy(Payment, config={**PAYMENT_CONFIG, 'ordering': ['-gone_on']})
 
         with self.assertLogs('parquet_archive.archive', level='ERROR') as logs, \
                 self.assertRaises(ArchiveError) as raised:
@@ -120,7 +118,6 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         policy = ArchivePolicy.objects.get()
         policy.config['schema'][column] = saved_type
         policy.save()
-        # NOTE: A code rollback that keeps the migration, so the database still has the values of the saved type
         with connection.cursor() as cursor:
             cursor.execute(
                 f'UPDATE example_apirequest SET {column} = %s WHERE id = %s',
@@ -147,7 +144,6 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         policy = ArchivePolicy.objects.get()
         policy.config['schema'][column] = saved_type
         policy.save()
-        # NOTE: A code rollback that keeps the migration, so the database still has the values of the saved type
         with connection.cursor() as cursor:
             cursor.execute('SET CONSTRAINTS ALL IMMEDIATE')
             cursor.execute(f'ALTER TABLE example_apirequest ALTER COLUMN {column} TYPE {database_type}')
@@ -169,12 +165,7 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         self.assertFalse([line for line in logs.output if 'started' not in line and 'finished' not in line])
 
     def test_soft_time_limit_stops_the_run_before_the_next_tables(self):
-        create_policy(Payment, config={
-            'rows_per_file': 1,
-            'filter': {'fields': ['paid_on'], 'keep_for': 1, 'unit': 'days'},
-            'ordering': ['-paid_on'],
-            'schema': {'id': 'Int64', 'paid_on': 'Date', 'description': 'String'},
-        })
+        create_policy(Payment, config=PAYMENT_CONFIG)
         Payment.objects.create(paid_on=date(2020, 1, 1))
 
         with patch('parquet_archive.archive._write_parquet', side_effect=SoftTimeLimitExceeded), \
@@ -185,7 +176,6 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
 
     def test_values_that_the_archive_types_would_change_are_not_archived(self):
         ApiRequest.objects.filter(pk=self.old_requests[0].pk).update(amount=Decimal('10.55'))
-        # NOTE: The field types of the model, while the database columns are still the old ones
         types = {**ArchivePolicy.objects.get().get_column_types(), 'amount': 'Decimal(14,1)', 'requested_at': 'Date'}
 
         with patch.object(ArchivePolicy, 'get_column_types', return_value=types), \
@@ -202,7 +192,6 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
 
     def test_values_that_polars_refuses_are_not_archived_nor_logged(self):
         ApiRequest.objects.filter(pk=self.old_requests[0].pk).update(status_code=987654321)
-        # NOTE: The field is now text, while the database column is still an integer
         types = {**ArchivePolicy.objects.get().get_column_types(), 'status_code': 'String'}
 
         with patch.object(ArchivePolicy, 'get_column_types', return_value=types), \
@@ -217,19 +206,14 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         self.assertIsNone(raised.exception.__cause__.__context__)
 
     def test_decimal_nan_stops_only_its_policy(self):
-        create_policy(Payment, config={
-            'rows_per_file': 10,
-            'filter': {'fields': ['paid_on'], 'keep_for': 1, 'unit': 'days'},
-            'ordering': ['-paid_on'],
-            'schema': {'id': 'Int64', 'paid_on': 'Date', 'description': 'String'},
-        })
+        create_policy(Payment, config=PAYMENT_CONFIG)
         Payment.objects.create(paid_on=date(2020, 1, 1))
-        to_parquet_value = archive._to_parquet_value
+        file_value = archive._file_value
 
-        def nan_amount(value):
-            return Decimal('NaN') if isinstance(value, Decimal) else to_parquet_value(value)
+        def nan_amount(info, row, column):
+            return Decimal('NaN') if column == 'amount' else file_value(info, row, column)
 
-        with patch.object(archive, '_to_parquet_value', nan_amount), \
+        with patch.object(archive, '_file_value', nan_amount), \
                 self.assertLogs('parquet_archive.archive', level='ERROR') as logs, self.assertRaises(ArchiveError):
             archive_tables()
 
@@ -237,13 +221,7 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         self.assertIn('The values of amount have a decimal NaN or infinity', logs.output[0])
 
     def test_panic_of_polars_stops_the_run(self):
-        # NOTE: polars turns a signal (e.g. the soft time limit) received while it converts the values into a panic
-        create_policy(Payment, config={
-            'rows_per_file': 10,
-            'filter': {'fields': ['paid_on'], 'keep_for': 1, 'unit': 'days'},
-            'ordering': ['-paid_on'],
-            'schema': {'id': 'Int64', 'paid_on': 'Date', 'description': 'String'},
-        })
+        create_policy(Payment, config=PAYMENT_CONFIG)
         Payment.objects.create(paid_on=date(2020, 1, 1))
 
         with patch.object(archive.pl, 'DataFrame', side_effect=PanicException('interrupted')), \
@@ -342,8 +320,6 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
             tracebacks.append(tracebacks[-1].tb_next)
         file_frame = next(tb.tb_frame for tb in tracebacks if tb.tb_frame.f_code.co_name == '_write_and_delete')
         self.assertNotIn('data_frame', file_frame.f_locals)
-
-        # NOTE: The rows of the first file were already deleted, those of the second are still in the database
         self.assertEqual(ApiRequest.objects.count(), 2)
 
         archive_tables()
@@ -353,6 +329,86 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         self.assertEqual(sorted(ArchiveFile.objects.values_list('path', flat=True)), sorted(files))
         self.assertEqual(sorted(data_frame['id'].to_list()), sorted(str(request.id) for request in self.old_requests))
         self.assertEqual(list(ApiRequest.objects.values_list('id', flat=True)), [self.recent.id])
+
+    @parameterized.expand([
+        ('storage', InMemoryStorage, 'save'),
+        ('index', type(ArchiveFile.objects), 'update_or_create'),
+    ])
+    def test_rows_of_the_file_that_fails_stay_in_the_table(self, _, owner, method):
+        original = getattr(owner, method)
+        calls = []
+
+        def fail_on_second_file(*args, **kwargs):
+            calls.append(args)
+            if len(calls) == 2:
+                raise ConnectionError('unavailable')
+            return original(*args, **kwargs)
+
+        with patch.object(owner, method, fail_on_second_file), \
+                self.assertLogs('parquet_archive.archive', level='ERROR'), self.assertRaises(ArchiveError):
+            archive_tables()
+
+        self.assertEqual(ApiRequest.objects.count(), 2)
+        self.assertEqual(ArchiveFile.objects.count(), 1)
+        self.assertIsNone(ArchivePolicy.objects.get().run_finished_at)
+
+    def test_storage_receives_the_file_from_the_start(self):
+        positions = []
+
+        def save(storage, name, content):
+            positions.append(content.tell())
+            return name
+
+        with patch.object(InMemoryStorage, 'save', save):
+            archive_tables()
+
+        self.assertEqual(positions, [0, 0])
+
+    def test_archived_row_is_set_to_null_in_the_rows_that_stay(self):
+        ApiRequest.objects.filter(pk=self.recent.pk).update(retry_of=self.old_requests[0])
+
+        archive_tables()
+
+        self.assertIsNone(ApiRequest.objects.get().retry_of_id)
+
+    def test_archives_the_rows_with_any_of_the_dates_of_the_filter_before_the_cutoff(self):
+        ArchivePolicy.objects.update(config={
+            **API_REQUEST_CONFIG,
+            'filter': {**API_REQUEST_CONFIG['filter'], 'fields': ['requested_at', 'reference_date']},
+        })
+        ApiRequest.objects.filter(pk=self.recent.pk).update(reference_date=date(2020, 1, 1))
+
+        archive_tables()
+
+        self.assertFalse(ApiRequest.objects.exists())
+
+    def test_file_whose_rows_could_not_be_deleted_is_kept_and_logged(self):
+        def refuse(**kwargs):
+            raise OperationalError('canceling statement due to statement timeout')
+
+        post_delete.connect(refuse, sender=ApiRequest)
+        self.addCleanup(post_delete.disconnect, refuse, sender=ApiRequest)
+        with self.assertLogs('parquet_archive.archive', level='WARNING') as logs, self.assertRaises(ArchiveError):
+            archive_tables()
+
+        path, = ArchiveFolder(ApiRequest).paths()
+        self.assertIn(path, logs.output[0])
+        self.assertFalse(ArchiveFile.objects.exists())
+        self.assertEqual(ApiRequest.objects.count(), 4)
+
+    def test_file_written_halfway_is_removed(self):
+        storage_class = type(get_storage())
+        save = storage_class.save
+
+        def save_half(storage, name, content):
+            save(storage, name, ContentFile(content.read()[:-20]))
+            raise OSError('No space left on device')
+
+        with patch.object(storage_class, 'save', save_half), \
+                self.assertLogs('parquet_archive.archive', level='ERROR'), self.assertRaises(ArchiveError):
+            archive_tables()
+
+        self.assertEqual(ArchiveFolder(ApiRequest).paths(), [])
 
     def test_does_not_delete_row_that_starts_matching_the_filter_during_the_run(self):
         write_parquet = archive._write_parquet
@@ -369,6 +425,25 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         _, data_frame = self._read_parquets()
         self.assertNotIn(str(created_during[0].id), data_frame['id'].to_list())
         self.assertTrue(ApiRequest.objects.filter(id=created_during[0].id).exists())
+
+    def test_row_that_follows_a_parent_archived_in_a_previous_file_keeps_its_link(self):
+        ApiRequest.objects.all().delete()
+        old = timezone.now() - relativedelta(years=1)
+        parents = [ApiRequest.objects.create(requested_at=old + timedelta(days=index)) for index in range(2)]
+        children = [ApiRequest.objects.create(requested_at=timezone.now(), retry_of=parent) for parent in parents]
+        policy = ArchivePolicy.objects.get()
+        policy.config['filter']['fields'] = ['requested_at', 'retry_of__requested_at']
+        policy.config['ordering'] = ['requested_at']
+        policy.save()
+
+        archive_tables()
+
+        _, data_frame = self._read_parquets()
+        self.assertEqual(dict(data_frame.select('id', 'retry_of_id').iter_rows()), {
+            **{str(parent.pk): None for parent in parents},
+            **{str(child.pk): str(child.retry_of_id) for child in children},
+        })
+        self.assertFalse(ApiRequest.objects.exists())
 
     def test_deletes_one_batch_per_file(self):
         with CaptureQueriesContext(connection) as queries:
@@ -444,7 +519,7 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         ArchivePolicy.objects.update(config={**API_REQUEST_CONFIG, 'rows_per_file': 3000})
         ApiRequest.objects.all().delete()
         now = timezone.now()
-        # NOTE: The newest has the largest id, so the order of the policy is the reverse of the order of the pks
+        # The order of the policy is the reverse of the order of the pks
         requests = [
             ApiRequest.objects.create(
                 id=UUID(int=number), requested_at=now - relativedelta(months=7 - number), body=f'body {number}'
@@ -476,7 +551,7 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
             archive_tables()
 
         cursor_sql = next(query['sql'] for query in queries.captured_queries if 'archive_text_bytes' in query['sql'])
-        # NOTE: The only mention of the column is the one inside the expression of its size
+        # Only inside the expression of its size
         self.assertEqual(cursor_sql.split(' FROM ')[0].count('"body"'), 1)
 
     def test_keeps_the_foreign_key_to_a_row_archived_in_an_earlier_file(self):
@@ -550,7 +625,11 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         self.assertEqual(data_frame['id'].to_list(), [str(request.id) for request in self.old_requests])
         self.assertEqual(ApiRequest.objects.count(), 1)
 
-    def test_skips_the_rows_that_left_the_table_or_the_filter_after_the_cursor_read_them(self):
+    @parameterized.expand([
+        ('with_long_columns', []),
+        ('without_long_columns', ['body']),
+    ])
+    def test_skips_the_rows_that_left_the_table_or_the_filter_after_the_cursor_read_them(self, _, exclude):
         ArchivePolicy.objects.update(config={**API_REQUEST_CONFIG, 'rows_per_file': 3000})
         read_long_columns = archive._read_long_columns
         gone, now_recent, kept = self.old_requests
@@ -560,7 +639,9 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
             ApiRequest.objects.filter(id=now_recent.id).update(requested_at=timezone.now())
             return read_long_columns(*args)
 
-        with patch('parquet_archive.archive._read_long_columns', side_effect=change_rows_first):
+        columns = {'example.apirequest': {'exclude': ['headers', 'duration', 'external_code', *exclude]}}
+        with self.settings(PARQUET_ARCHIVE_COLUMNS=columns), \
+                patch('parquet_archive.archive._read_long_columns', side_effect=change_rows_first):
             archive_tables()
 
         _, data_frame = self._read_parquets()
@@ -592,6 +673,14 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         policy = ArchivePolicy.objects.get()
         self.assertEqual(policy.run_started_at, datetime(2026, 12, 1, 10, tzinfo=dt_timezone.utc))
         self.assertEqual(policy.run_finished_at, datetime(2026, 12, 1, 10, 1, tzinfo=dt_timezone.utc))
+
+    def test_registers_the_run_only_in_its_policy(self):
+        payment_policy = create_policy(Payment)
+
+        archive_tables(model_names=['apirequest'])
+
+        payment_policy.refresh_from_db()
+        self.assertEqual((payment_policy.run_started_at, payment_policy.run_finished_at), (None, None))
 
     def test_failed_run_keeps_the_last_finish(self):
         last_finish = timezone.now() - timedelta(days=1)
@@ -652,6 +741,69 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
 
         self.assertEqual(ApiRequest.objects.count(), 1)
         self.assertEqual(archive_tables_task.name, 'parquet_archive.archive_tables')
+
+
+class DeleteCommittedTest(ArchiveStorageMixin, TransactionTestCase):
+
+    def test_file_is_kept_when_an_on_commit_hook_fails(self):
+        def refuse():
+            raise IntegrityError('refused by the hook')
+
+        def delete_hook(**kwargs):
+            transaction.on_commit(refuse)
+
+        create_policy()
+        ApiRequest.objects.create(requested_at=timezone.now() - relativedelta(months=6))
+        post_delete.connect(delete_hook, sender=ApiRequest)
+        self.addCleanup(post_delete.disconnect, delete_hook, sender=ApiRequest)
+
+        with self.assertLogs('parquet_archive.archive', level='ERROR'), self.assertRaises(ArchiveError):
+            archive_tables()
+
+        self.assertFalse(ApiRequest.objects.exists())
+        self.assertEqual(ArchiveFolder(ApiRequest).load().collect().height, 1)
+
+    def _archive_with_failed_commit(self, error, raised=ArchiveError):
+        create_policy()
+        ApiRequest.objects.create(requested_at=timezone.now() - relativedelta(months=6))
+        commit = connection.commit
+        errors = [error]
+
+        def fail_once():
+            if errors:
+                raise errors.pop()
+            commit()
+
+        with patch.object(connection, 'commit', fail_once), \
+                self.assertLogs('parquet_archive.archive', level='WARNING') as logs, self.assertRaises(raised):
+            archive_tables()
+        self.assertTrue(ApiRequest.objects.exists())
+        return logs.output
+
+    @parameterized.expand([
+        ('connection_lost', OperationalError('server closed the connection unexpectedly')),
+        ('refused', IntegrityError('violates foreign key constraint')),
+    ])
+    def test_file_is_kept_and_logged_when_the_commit_fails(self, _, error):
+        logs = self._archive_with_failed_commit(error)
+
+        path, = ArchiveFolder(ApiRequest).paths()
+        self.assertIn(path, logs[0])
+
+    def test_soft_time_limit_during_the_commit_stops_the_run(self):
+        error = OperationalError('the connection is closed')
+        error.__context__ = SoftTimeLimitExceeded()
+
+        self._archive_with_failed_commit(error, raised=SoftTimeLimitExceeded)
+
+    def test_soft_time_limit_during_the_removal_of_the_file_stops_the_run(self):
+        create_policy()
+        ApiRequest.objects.create(requested_at=timezone.now() - relativedelta(months=6))
+
+        with patch.object(InMemoryStorage, 'save', side_effect=OSError('No space left on device')), \
+                patch.object(InMemoryStorage, 'delete', side_effect=SoftTimeLimitExceeded), \
+                self.assertLogs('parquet_archive.archive', level='ERROR'), self.assertRaises(SoftTimeLimitExceeded):
+            archive_tables()
 
 
 class RelationsBlockingDeleteTest(ArchiveStorageMixin, TestCase):
@@ -770,6 +922,11 @@ class ChangedColumnsTest(SimpleTestCase):
         with self.assertRaises(TypeError):
             pl.DataFrame({'a': values}, schema={'a': dtype})
 
+    @parameterized.expand(['NaN', 'Infinity', '-Infinity'])
+    def test_decimal_that_polars_panics_on_is_refused_before(self, value):
+        with self.assertRaisesMessage(ArchiveError, 'The values of a have a decimal NaN or infinity'):
+            archive._data_frame({'a': [Decimal('1'), Decimal(value)]}, {'a': pl.Decimal(14, 2)})
+
     def test_changed_column_with_the_types(self):
         columns = {'a': [Decimal('1.234')], 'b': ['x'], 'c': [datetime(2024, 1, 2, 10, 30)]}
         data_frame = pl.DataFrame(columns, schema={'a': pl.Decimal(14, 2), 'b': pl.String, 'c': pl.Date})
@@ -796,11 +953,6 @@ class IndexFilesTest(ArchiveStorageMixin, TestCase):
     def _registered(self):
         return sorted(ArchiveFile.objects.values_list('path', 'rows', 'field', 'min_date', 'max_date'))
 
-    def _save_parquet(self, name, columns):
-        file = io.BytesIO()
-        pl.DataFrame(columns).write_parquet(file)
-        get_storage().save(f'apirequest/{name}', ContentFile(file.getvalue()))
-
     def test_registers_the_files_written_before_the_index(self):
         ArchiveFile.objects.all().delete()
 
@@ -817,6 +969,49 @@ class IndexFilesTest(ArchiveStorageMixin, TestCase):
 
         self.assertEqual(self._registered(), self.registered)
 
+    def test_indexes_and_removes_more_files_than_a_batch(self):
+        ArchiveFile.objects.all().delete()
+        for index in range(3):
+            save_parquet(f'20250101T00000{index}_x.parquet', {
+                'id': ['x'], 'requested_at': [datetime(2025, 1, 1, tzinfo=dt_timezone.utc)]
+            })
+        ArchiveFile.objects.bulk_create(
+            ArchiveFile(content_type=self.policy.content_type, path=f'gone_{index}.parquet', rows=1)
+            for index in range(5)
+        )
+
+        with patch.object(archive, 'INDEX_BATCH_SIZE', 2):
+            index_files()
+
+        self.assertEqual(
+            sorted(ArchiveFile.objects.values_list('path', flat=True)), sorted(ArchiveFolder(ApiRequest).paths())
+        )
+        self.assertEqual(ArchiveFile.objects.count(), 5)
+
+    def test_keeps_the_index_of_the_other_tables(self):
+        ArchiveFile.objects.create(
+            content_type=ContentType.objects.get_for_model(Payment), path='payment.parquet', rows=1
+        )
+
+        index_files()
+
+        self.assertTrue(ArchiveFile.objects.filter(path='payment.parquet').exists())
+
+    def test_keeps_what_was_saved_while_it_listed_the_storage(self):
+        paths = ArchiveFolder.paths
+
+        def save_after_listing(folder):
+            listed = paths(folder)
+            ArchiveFile.objects.create(content_type=self.policy.content_type, path='new.parquet', rows=1)
+            ArchivePolicy.objects.update(active=False)
+            return listed
+
+        with patch.object(ArchiveFolder, 'paths', save_after_listing):
+            index_files()
+
+        self.assertTrue(ArchiveFile.objects.filter(path='new.parquet').exists())
+        self.assertFalse(ArchivePolicy.objects.get().active)
+
     def test_reads_again_the_files_indexed_by_another_field(self):
         ArchiveFile.objects.update(field='status_code', min_date=None, max_date=None)
 
@@ -826,7 +1021,7 @@ class IndexFilesTest(ArchiveStorageMixin, TestCase):
 
     def test_also_indexes_the_daily_folders_of_older_versions(self):
         requested_at = datetime(2025, 1, 10, 12, tzinfo=dt_timezone.utc)
-        self._save_parquet('requested_at=2025-01-10/20250410T000000_x.parquet', {
+        save_parquet('requested_at=2025-01-10/20250410T000000_x.parquet', {
             'id': ['x'], 'requested_at': [requested_at]
         })
 
@@ -838,14 +1033,14 @@ class IndexFilesTest(ArchiveStorageMixin, TestCase):
         )
 
     def test_file_without_the_index_field_is_registered_without_range(self):
-        self._save_parquet('20250101T000000_old.parquet', {'id': ['x', 'y']})
+        save_parquet('20250101T000000_old.parquet', {'id': ['x', 'y']})
 
         index_files()
 
         self.assertIn(('20250101T000000_old.parquet', 2, 'requested_at', None, None), self._registered())
 
     def test_datetime_without_time_zone_is_utc(self):
-        self._save_parquet('20250101T000000_naive.parquet', {'id': ['x'], 'requested_at': [datetime(2025, 1, 10, 12)]})
+        save_parquet('20250101T000000_naive.parquet', {'id': ['x'], 'requested_at': [datetime(2025, 1, 10, 12)]})
 
         index_files()
 
@@ -855,7 +1050,7 @@ class IndexFilesTest(ArchiveStorageMixin, TestCase):
         )
 
     def test_reads_the_files_with_other_column_types_in_the_same_batch(self):
-        self._save_parquet('20250101T000000_naive.parquet', {
+        save_parquet('20250101T000000_naive.parquet', {
             'id': ['x'], 'requested_at': [datetime(2025, 1, 10, 12)], 'status_code': ['abc']
         })
         ArchiveFile.objects.all().delete()
@@ -876,13 +1071,24 @@ class IndexFilesTest(ArchiveStorageMixin, TestCase):
         self.assertEqual(self._registered(), self.registered)
         self.assertIn('apirequest/20250101T000000_broken.parquet could not be indexed', logs.output[0])
 
+    def test_file_of_another_field_that_cannot_be_read_does_not_queue_the_indexing_on_every_page(self):
+        path = ArchiveFile.objects.values_list('path', flat=True)[0]
+        ArchiveFile.objects.filter(path=path).update(field='other')
+        self.assertTrue(self.policy.claim_indexing())
+
+        with patch.object(archive, '_read_file_stats', side_effect=OSError('S3 unavailable')), \
+                self.assertLogs('parquet_archive.archive', level='ERROR'):
+            index_files()
+
+        self.assertFalse(self.policy.claim_indexing())
+
+        index_files()
+
+        self.assertEqual(self._registered(), self.registered)
+        self.assertTrue(self.policy.claim_indexing())
+
     def test_policy_that_fails_does_not_stop_the_others(self):
-        payment_policy = create_policy(Payment, config={
-            'rows_per_file': 1,
-            'filter': {'fields': ['paid_on'], 'keep_for': 1, 'unit': 'days'},
-            'ordering': ['-paid_on'],
-            'schema': {'id': 'Int64', 'paid_on': 'Date', 'description': 'String'},
-        })
+        payment_policy = create_policy(Payment, config=PAYMENT_CONFIG)
         index_policy_files = archive._index_policy_files
 
         def fail_on_the_requests(policy):
@@ -898,13 +1104,20 @@ class IndexFilesTest(ArchiveStorageMixin, TestCase):
         self.assertIsNotNone(payment_policy.indexed_at)
         self.assertEqual(str(raised.exception), 'Archive policies that failed: example.apirequest.')
 
+    def test_indexing_that_reads_no_file_fails_and_keeps_the_index(self):
+        index_files()
+        ArchivePolicy.objects.update(indexed_at=None)
+        ArchiveFile.objects.update(field='other')
+
+        with patch.object(ArchiveFolder, '_read_file', side_effect=OSError('S3 unavailable')), \
+                self.assertLogs('parquet_archive.archive', level='ERROR'), self.assertRaises(ArchiveError):
+            index_files()
+
+        self.assertTrue(ArchiveFile.objects.exists())
+        self.assertIsNone(ArchivePolicy.objects.get().indexed_at)
+
     def test_soft_time_limit_stops_the_indexing_before_the_next_tables(self):
-        create_policy(Payment, config={
-            'rows_per_file': 1,
-            'filter': {'fields': ['paid_on'], 'keep_for': 1, 'unit': 'days'},
-            'ordering': ['-paid_on'],
-            'schema': {'id': 'Int64', 'paid_on': 'Date', 'description': 'String'},
-        })
+        create_policy(Payment, config=PAYMENT_CONFIG)
 
         with patch.object(ArchiveFolder, 'paths', side_effect=SoftTimeLimitExceeded), \
                 self.assertRaises(SoftTimeLimitExceeded):
