@@ -13,7 +13,6 @@ from django.db.models.constants import LOOKUP_SEP
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 
-from parquet_archive.checks import WILDCARD_IGNORED_COLUMNS
 from parquet_archive.conf import ALL_FIELDS, get_column_spec
 from parquet_archive.schema import (
     field_of_path, is_date_path, polars_type_for_field, relations_blocking_delete, repeats_rows, to_polars_schema,
@@ -23,6 +22,11 @@ from parquet_archive.schema import (
 INDEXING_RETRY_AFTER = timedelta(hours=1)
 
 BLOCKING_RELATIONS = 'its rows are deleted after archiving and these relations prevent it'
+
+WILDCARD_IGNORED_COLUMNS = (
+    'ignore_db_columns in PARQUET_ARCHIVE_COLUMNS["*"] would delete the values of those columns in every archived '
+    'table without archiving them, declare it in the column spec of each model'
+)
 
 SPEC_KEYS = ('fields', 'exclude', 'filter', 'ordering', 'ignore_db_columns')
 
@@ -127,7 +131,7 @@ def spec_problems(model, spec):
 def table_columns(model):
     """Columns of the model's tables in the database (its own and those of its parents), as (table, column) pairs."""
     connection = connections[router.db_for_write(model)]
-    tables = dict.fromkeys([model, *model._meta.get_parent_list()])
+    tables = [model, *model._meta.get_parent_list()]
     columns = []
     with connection.cursor() as cursor:
         for table in dict.fromkeys(table_model._meta.db_table for table_model in tables):
@@ -259,8 +263,7 @@ class ArchivePolicy(models.Model):
 
     def get_filter_fields(self):
         """Date fields of the filter: the ones of the column spec in the code, when it has them, or the saved ones."""
-        spec = get_column_spec(self.content_type) or {}
-        return spec.get('filter', self.config['filter']['fields'])
+        return get_column_spec(self.content_type).get('filter', self.config['filter']['fields'])
 
     def get_dropped_fields(self):
         """
@@ -270,8 +273,7 @@ class ArchivePolicy(models.Model):
         column spec with fields replaces the saved columns.
         """
         model = self.content_type.model_class()
-        spec = get_column_spec(self.content_type) or {}
-        if model is None or 'fields' in spec:
+        if model is None or 'fields' in get_column_spec(self.content_type):
             return []
         return [
             name for name in self.config['schema'] if LOOKUP_SEP not in name and field_of_path(model, name) is None
@@ -279,8 +281,7 @@ class ArchivePolicy(models.Model):
 
     def get_ordering(self):
         """Ordering of the files: the one of the column spec in the code, when it has one, or the saved one."""
-        spec = get_column_spec(self.content_type) or {}
-        return spec.get('ordering', self.config['ordering'])
+        return get_column_spec(self.content_type).get('ordering', self.config['ordering'])
 
     def claim_indexing(self):
         """
@@ -343,31 +344,25 @@ class ArchivePolicy(models.Model):
         if model is None:
             return ['its model is no longer in the project']
 
-        spec = get_column_spec(self.content_type) or {}
+        spec = get_column_spec(self.content_type)
         # NOTE: E005 stops it in the checks, which call_command('migrate') and --skip-checks skip, and the rest reads
         # the spec as a dict of lists
         problems = spec_format_problems(spec)
         if problems:
             return problems
-        problems = spec_problems(model, spec) if spec else []
+        problems = spec_problems(model, spec)
         # NOTE: E004 also stops it only in the checks. The spec is the object of '*' when the model has none of its own
         if spec.get('ignore_db_columns') and spec is settings.PARQUET_ARCHIVE_COLUMNS.get('*'):
             problems.append(WILDCARD_IGNORED_COLUMNS)
         if 'fields' in spec:
-            columns = {
-                column: self.config['schema'][column]
-                for column in spec_columns(model, spec)
-                if column in self.config['schema']
-            }
+            columns = [column for column in spec_columns(model, spec) if column in self.config['schema']]
         else:
             exclude = excluded_names(model, spec)
             problems += [
                 f'{column} is not in the saved columns, archive or exclude it in PARQUET_ARCHIVE_COLUMNS["{self}"]'
                 for column in unsaved_columns(model, self.config['schema'], exclude)
             ]
-            columns = {
-                column: type_name for column, type_name in self.config['schema'].items() if column not in exclude
-            }
+            columns = [column for column in self.config['schema'] if column not in exclude]
         orphans = orphan_columns(model, table_columns(model), spec.get('ignore_db_columns', []))
         if orphans:
             problems.append(
@@ -380,7 +375,7 @@ class ArchivePolicy(models.Model):
         narrowing_stops = connections[router.db_for_read(model)].vendor != 'postgresql'
         # NOTE: A column of a policy created by a migration may be anything values() takes, e.g. the name of a
         # foreign key, pk or a field of a relation
-        for column, saved_type in columns.items():
+        for column in columns:
             if column in dropped:
                 continue
             field = field_of_path(model, column)
@@ -388,7 +383,7 @@ class ArchivePolicy(models.Model):
                 # NOTE: A renamed field also looks removed, and archiving without its column would lose its data
                 problems.append(f'the saved column {column} is no longer in the model')
                 continue
-            current_type = polars_type_for_field(field)
+            saved_type, current_type = self.config['schema'][column], polars_type_for_field(field)
             if current_type is None:
                 # NOTE: Fields with from_db_value (e.g. encrypted) would be archived as the decrypted object
                 problems.append(f'{column} has a type the archive does not support')
@@ -435,7 +430,7 @@ class ArchivePolicy(models.Model):
         model = self.content_type.model_class()
         if model is None:
             return list(schema)
-        spec = get_column_spec(self.content_type) or {}
+        spec = get_column_spec(self.content_type)
         if 'fields' in spec:
             return spec_columns(model, spec)
         skipped = {*excluded_names(model, spec), *self.get_dropped_fields()}

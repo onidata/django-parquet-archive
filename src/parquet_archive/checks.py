@@ -1,5 +1,11 @@
+from django.apps import apps
+from django.conf import settings
 from django.core.checks import Error, Info, Tags, Warning, register
 from django.db import DatabaseError, transaction
+
+from parquet_archive.models import (
+    BLOCKING_RELATIONS, WILDCARD_IGNORED_COLUMNS, ArchivePolicy, spec_format_problems, spec_problems
+)
 
 
 HINT = (
@@ -17,16 +23,10 @@ RELATIONS_HINT = (
     'child of a multi-table inheritance) or deactivate the policy. Changing the relation to on_delete=SET_NULL does '
     'not fix it either: the related rows would lose the link to the archived rows, with no record of it.'
 )
-WILDCARD_IGNORED_COLUMNS = (
-    'ignore_db_columns in PARQUET_ARCHIVE_COLUMNS["*"] would delete the values of those columns in every archived '
-    'table without archiving them, declare it in the column spec of each model'
-)
 
 
 def problem_hint(problem):
     """What fixes a problem of ArchivePolicy.model_problems."""
-    from parquet_archive.models import BLOCKING_RELATIONS
-
     return RELATIONS_HINT if problem.startswith(BLOCKING_RELATIONS) else HINT
 
 
@@ -40,8 +40,6 @@ def check_archive_policies(app_configs=None, databases=None, **kwargs):
     runner and in check --database. It only warns: an error would stop
     migrate.
     """
-    from parquet_archive.models import ArchivePolicy
-
     labels = None if app_configs is None else {app_config.label for app_config in app_configs}
     warnings = []
     for database in databases or []:
@@ -91,11 +89,6 @@ def check_column_specs(app_configs=None, **kwargs):
     runner), so a field added, renamed or removed without updating the spec
     stops there, before any deploy.
     """
-    from django.apps import apps
-    from django.conf import settings
-
-    from parquet_archive.models import spec_format_problems, spec_problems
-
     specs = getattr(settings, 'PARQUET_ARCHIVE_COLUMNS', {})
     if not isinstance(specs, dict):
         return [Error(

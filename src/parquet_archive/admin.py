@@ -87,10 +87,6 @@ def _is_period_only(field, lookups):
     return True
 
 
-def _short_date(day):
-    return date_format(day, 'SHORT_DATE_FORMAT')
-
-
 class DataSourceFilter(admin.SimpleListFilter):
     """
     Switches the changelist between the database rows and the archived rows.
@@ -154,7 +150,7 @@ class ArchiveDayFilter(FieldListFilter):
             'query_string': changelist.get_query_string(remove=[f'{self.field_path}__']),
             'display': _('All'),
         }
-        shown_day = changelist.archive_period and changelist.archive_period[1]
+        shown_day = changelist.archive_period[1]
         shown_month = shown_day and (shown_day.year, shown_day.month)
         for month, days in groupby(changelist.archive_days, attrgetter('year', 'month')):
             first_day = date(*month, 1)
@@ -165,7 +161,7 @@ class ArchiveDayFilter(FieldListFilter):
             if month != shown_month:
                 continue
             for day in days:
-                yield self._choice(changelist, day, day + timedelta(days=1), _short_date(day))
+                yield self._choice(changelist, day, day + timedelta(days=1), date_format(day, 'SHORT_DATE_FORMAT'))
 
 
 class ArchiveChangeList(ChangeList):
@@ -195,7 +191,7 @@ class ArchiveChangeList(ChangeList):
         self.date_hierarchy = None
 
         policy, self.index_field = ArchivePolicy.get_with_index_field(self.model)
-        self.archive_period, self.archive_days = None, []
+        self.archive_period, self.archive_days = (None, None), []
         field_filters = [list_filter for list_filter in self.filter_specs if isinstance(list_filter, FieldListFilter)]
         lookups = dict(remaining_lookup_params)
         for list_filter in field_filters:
@@ -268,15 +264,11 @@ class ArchiveChangeList(ChangeList):
         )
         self.archive_days = _covered_days(files)
         # NOTE: Each page reads only a few files, and the newest one has every column (old files get the new ones empty)
-        schema = self._newest_schema(files)
-        self.archive_folder = ArchiveFolder(self.model, schema)
-        self.root_queryset = IndexedQuery(self.model, self.archive_folder, files)
+        folder = ArchiveFolder(self.model, self._newest_schema(files))
+        self.root_queryset = IndexedQuery(self.model, folder, files)
 
         start, end = period_bounds(field, lookups)
-        if start is not None or end is not None:
-            self.archive_period = (
-                start and day_of(start), end and day_of(end - timedelta(microseconds=1))
-            )
+        self.archive_period = start and day_of(start), end and day_of(end - timedelta(microseconds=1))
         period_files = [
             file for file in files
             if (start is None or file.max_date >= start) and (end is None or file.min_date < end)
@@ -284,12 +276,8 @@ class ArchiveChangeList(ChangeList):
 
         sorts_by_the_index = isinstance(ordering[0], str) and ordering[0].removeprefix('-') == field.attname
         if _is_period_only(field, lookups) and not self.query and sorts_by_the_index:
-            return IndexedQuery(self.model, self.archive_folder, period_files, (start, end), lookups, ordering)
-
-        paths = self._limit_files(request, field, period_files)
-        return ArchiveQuery(self.model, self.archive_folder, self.archive_folder.read(self.archive_folder.sources(
-            sort_newest_first(paths)
-        )))
+            return IndexedQuery(self.model, folder, period_files, (start, end), lookups, ordering)
+        return ArchiveQuery(self.model, folder, folder.load(self._limit_files(request, field, period_files)))
 
     def _check_the_index(self, request, policy, table_files, field):
         """
@@ -486,6 +474,7 @@ class ArchiveAdminMixin:
         folder = ArchiveFolder(self.model)
         policy, index_field = ArchivePolicy.get_with_index_field(self.model)
         changelist_params = {DataSourceFilter.parameter_name: DataSourceFilter.ARCHIVE}
+        paths = None
         if index_field:
             # NOTE: The changelist link carries the date of the row, and the files whose range has it are the only
             # ones read
@@ -500,23 +489,23 @@ class ArchiveAdminMixin:
             paths = ArchiveFile.objects.filter(
                 content_type=policy.content_type, field=index_field, min_date__lte=at, max_date__gte=at
             ).values_list('path', flat=True)
-        else:
-            paths = None
 
         changelist_url = reverse(
             'admin:%s_%s_changelist' % (self.opts.app_label, self.opts.model_name),
             current_app=self.admin_site.name
         )
+        changelist_url = f'{changelist_url}?{urlencode(changelist_params)}'
         try:
-            frame = folder.load() if paths is None else folder.read(folder.sources(sort_newest_first(paths)))
-            query = ArchiveQuery(self.model, folder, frame)
+            query = ArchiveQuery(self.model, folder, folder.load(paths))
             try:
                 query = query.apply_lookups({'pk': [unquote(object_id)]})
             except CONVERSION_ERRORS:
                 # NOTE: A primary key the field no longer converts (written before it changed type) is looked up as
                 # it is in the file, as the list links to it
                 pk_column = pl.col(self.opts.pk.attname).cast(pl.String)
-                query = ArchiveQuery(self.model, folder, frame.filter(pk_column == unquote(object_id)), query.columns)
+                query = ArchiveQuery(
+                    self.model, folder, query.frame.filter(pk_column == unquote(object_id)), query.columns
+                )
             rows = query[:1]
         except READ_ERRORS:
             # NOTE: Like the admin with an object that no longer exists, it goes back to the list with the message
@@ -528,7 +517,7 @@ class ArchiveAdminMixin:
                 ))
             else:
                 messages.error(request, _('Some archive files of this table could not be read.'))
-            return redirect(f'{changelist_url}?{urlencode(changelist_params)}')
+            return redirect(changelist_url)
         if not rows:
             raise Http404(_('Row %(pk)s not found in the archive.') % {'pk': object_id})
         if not self.has_view_or_change_permission(request, rows[0]):
@@ -549,7 +538,7 @@ class ArchiveAdminMixin:
                 (name, display_for_value(value, self.get_empty_value_display()))
                 for name, value in getattr(rows[0], EXTRA_COLUMNS).items()
             ],
-            'changelist_url': f'{changelist_url}?{urlencode(changelist_params)}',
+            'changelist_url': changelist_url,
         }
         return TemplateResponse(request, 'admin/parquet_archive/detail.html', context)
 

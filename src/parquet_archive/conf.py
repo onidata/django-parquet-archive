@@ -38,8 +38,8 @@ def get_column_spec(content_type):
     'exclude': [...], 'ignore_db_columns': [...]}, by 'app_label.model' (as
     in ContentType) or '*' for every policy. Without 'fields', the saved
     columns are archived less the excluded ones. 'filter' (date field paths)
-    and 'ordering', when present, replace the saved ones too. None when the
+    and 'ordering', when present, replace the saved ones too. Empty when the
     model has none.
     """
     specs = getattr(settings, 'PARQUET_ARCHIVE_COLUMNS', {})
-    return specs.get(f'{content_type.app_label}.{content_type.model}', specs.get('*'))
+    return specs.get(f'{content_type.app_label}.{content_type.model}', specs.get('*')) or {}

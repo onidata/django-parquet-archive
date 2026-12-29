@@ -92,14 +92,6 @@ def _for_each_policy(policies, run, failure):
         raise ArchiveError(f'Archive policies that failed: {", ".join(errors)}.') from next(iter(errors.values()))
 
 
-def get_archive_infos(model_names=None):
-    """
-    Active policies in the format consumed by the archive. model_names limits
-    them by the lowercase model name (ContentType.model), e.g. ['apirequest'].
-    """
-    return [policy.get_archive_info() for policy in _policies(model_names).filter(active=True)]
-
-
 def _instant(value):
     """A date as its midnight and a datetime with time zone in UTC, without it (see ArchiveQuery)."""
     if type(value) is date:
@@ -147,10 +139,6 @@ def _changed_columns(data_frame, columns):
     return changed
 
 
-def _is_non_finite_decimal(value):
-    return isinstance(value, Decimal) and not value.is_finite()
-
-
 def _refuses(name, values, dtype):
     try:
         pl.DataFrame({name: values}, schema={name: dtype})
@@ -168,7 +156,8 @@ def _data_frame(columns, schema):
     """
     non_finite = [
         name for name, values in columns.items()
-        if isinstance(schema[name], pl.Decimal) and any(map(_is_non_finite_decimal, values))
+        if isinstance(schema[name], pl.Decimal)
+        and any(isinstance(value, Decimal) and not value.is_finite() for value in values)
     ]
     if non_finite:
         raise ArchiveError(
@@ -251,12 +240,8 @@ def _long_columns(info):
 
 def _text_bytes(info, long_columns):
     """Database expression with the bytes in the long columns of a row (JSON as text)."""
-    model = info['model']
-    sizes = []
-    for column in long_columns:
-        text = Cast(column, TextField()) if isinstance(field_of_path(model, column), models.JSONField) else column
-        sizes.append(Coalesce(ByteLength(text), Value(0)))
-    return sum(sizes, Value(0))
+    texts = [Cast(column, TextField()) if column in info['json_columns'] else column for column in long_columns]
+    return sum((Coalesce(ByteLength(text), Value(0)) for text in texts), Value(0))
 
 
 def _values(info, rows, column_names, **expressions):
@@ -475,11 +460,11 @@ def index_files(model_names=None):
 
 
 def _index_policy_files(policy):
-    if policy.content_type.model_class() is None:
+    model = policy.content_type.model_class()
+    if model is None:
         logger.warning('Archive policy %s was not indexed: its model is not in the project.', policy)
         return
 
-    model = policy.content_type.model_class()
     index_field = policy.get_index_field()
     files = ArchiveFile.objects.filter(content_type=policy.content_type)
     # NOTE: The index is read before listing the storage, so a file that the archive registers in between is not

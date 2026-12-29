@@ -111,17 +111,16 @@ class ArchivePolicyForm(forms.ModelForm):
                 'columns': [field for field in self.instance.get_schema_fields() if field != pk],
             })
 
-        if model is None:
-            for field_name in ('date_fields', 'ordering', 'columns'):
-                self.fields[field_name].help_text = _('Choose the model to list its fields.')
-        else:
+        if model:
             self._build_choices(model)
-
-        if model is None and self.instance.pk:
+        elif self.instance.pk:
             # NOTE: The model was removed from the project: the configuration is kept and only active can change, so
             # the history of the admin does not record the configuration fields as changed
             for field_name in CONFIGURATION_FIELDS:
                 del self.fields[field_name]
+        else:
+            for field_name in ('date_fields', 'ordering', 'columns'):
+                self.fields[field_name].help_text = _('Choose the model to list its fields.')
 
     def _get_selected_model(self):
         if self.instance.pk:
@@ -219,12 +218,8 @@ class ArchivePolicyForm(forms.ModelForm):
             )
 
         selected = {pk.attname, *columns}
-        schema = {}
-        for field in model._meta.concrete_fields:
-            type_name = polars_type_for_field(field)
-            if field.attname in selected and type_name:
-                schema[field.attname] = type_name
-        return schema
+        types = {field.attname: polars_type_for_field(field) for field in model._meta.concrete_fields}
+        return {column: type_name for column, type_name in types.items() if column in selected and type_name}
 
     def save(self, commit=True):
         # NOTE: Without the schema (see clean) the model was removed from the project and the configuration is kept

@@ -315,4 +315,6 @@ class ModelProblemsTest(TestCase):
         policy = ArchivePolicy.objects.create(content_type=gone, config=API_REQUEST_CONFIG)
 
         self.assertEqual(policy.model_problems(), ['its model is no longer in the project'])
+        self.assertEqual(policy.get_dropped_fields(), [])
+        self.assertEqual(policy.get_column_types(), API_REQUEST_CONFIG['schema'])
         self.assertEqual(policy.get_schema_fields(), list(API_REQUEST_CONFIG['schema']))

@@ -135,9 +135,9 @@ class ArchiveFolder:
             for path in paths
         ]
 
-    def load(self):
-        """LazyFrame with every file of the folder."""
-        return self.read(self.sources(self.paths()))
+    def load(self, paths=None):
+        """LazyFrame of the files of the paths, from newest to oldest, or of every file of the folder without them."""
+        return self.read(self.sources(self.paths() if paths is None else sort_newest_first(paths)))
 
     def read_schema(self, path):
         """Columns of one file, read from its footer."""
@@ -453,11 +453,9 @@ class ArchiveQuery:
             if ignore_case:
                 expression, value = expression.str.to_lowercase(), value.lower()
             return function(expression, value)
-        if lookup_type == 'isnull':
-            return OPERATORS[lookup_type](pl.col(column), value)
         if lookup_type == 'in':
             value = [self._to_column_value(column, field, item) for item in value]
-        else:
+        elif lookup_type != 'isnull':
             value = self._to_column_value(column, field, value)
         return OPERATORS[lookup_type](pl.col(column), value)
 
@@ -611,7 +609,7 @@ class ArchiveQuery:
         start = index.start or 0
         length = None if index.stop is None else index.stop - start
         pk = self.model._meta.pk.attname
-        if pk not in self.columns or FILE_COLUMN not in self.columns:
+        if pk not in self.columns:
             return self._instances(self.frame.slice(start, length).collect(engine='streaming'))
 
         # NOTE: Sorting with every column would load the whole period into memory, so the page is picked
@@ -657,9 +655,8 @@ class IndexedQuery:
         self._counts = None
 
     def _query(self, group):
-        sources = sort_newest_first(self.folder.sources(file.path for file in group.files))
         # NOTE: The lookups take the types of the files of the group, which may differ from the newest file's
-        query = ArchiveQuery(self.model, self.folder, self.folder.read(sources))
+        query = ArchiveQuery(self.model, self.folder, self.folder.load(file.path for file in group.files))
         return query.apply_lookups(self.lookups).sort(self.ordering)
 
     def _is_inside_the_period(self, group):

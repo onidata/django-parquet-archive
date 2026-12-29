@@ -51,7 +51,6 @@ POLARS_TYPE_BY_FIELD = {
     'DateField': 'Date',
     'DateTimeField': 'Datetime',
     'DurationField': 'Duration',
-    'JSONField': 'Json',
 }
 
 # NOTE: Every Int64 has exactly one text, and polars refuses an int (read from a column that is still an integer) in
