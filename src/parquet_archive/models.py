@@ -40,11 +40,7 @@ def _is_names(value):
 
 
 def spec_format_problems(spec):
-    """
-    What in a column spec is not in its format (see get_column_spec): not a
-    dict, a key it does not take, or a value that is not a list of names
-    (fields also takes '__all__'). A string would be read letter by letter.
-    """
+    """What in a column spec is not in its format, e.g. a string, which would be read letter by letter."""
     if not isinstance(spec, dict):
         return ['the column spec is not a dict, e.g. {"fields": "__all__", "exclude": ["notes"]}']
     problems = []
@@ -71,14 +67,7 @@ def spec_columns(model, spec):
 
 
 def spec_problems(model, spec):
-    """
-    What in a column spec does not match the model: names that are not
-    fields, the primary key in exclude, fields neither in fields nor in
-    exclude (when fields is a list), selected fields whose type the archive
-    does not support, and paths of the filter or of the ordering that are not
-    fields. Without fields, the policy archives its saved columns less the
-    excluded ones.
-    """
+    """What in a column spec does not match the model."""
     fields, exclude = spec.get('fields'), spec.get('exclude', [])
     names = set().union(*(_spec_names(field) for field in model._meta.concrete_fields))
     listed = [*(fields if fields not in (None, ALL_FIELDS) else []), *exclude]
@@ -135,19 +124,14 @@ def table_columns(model):
     columns = []
     with connection.cursor() as cursor:
         for table in dict.fromkeys(table_model._meta.db_table for table_model in tables):
-            # NOTE: Not the introspection of Django, which does not find a table of another schema (e.g. a db_table
-            # like 'audit"."request')
+            # NOTE: The introspection of Django does not find a table of another schema (db_table 'audit"."request')
             cursor.execute(f'SELECT * FROM {connection.ops.quote_name(table)} WHERE 1 = 0')
             columns += [(table, column[0]) for column in cursor.description]
     return columns
 
 
 def orphan_columns(model, columns, ignored):
-    """
-    Columns of table_columns that no field of the model maps to, e.g. the code
-    is older than the migrations applied or a field was removed only from the
-    model. Their values would be deleted with the rows without being archived.
-    """
+    """Columns of the table that no field maps to, whose values would be deleted without being archived."""
     known = {(field.model._meta.db_table, field.column) for field in model._meta.concrete_fields}
     return [column for table, column in columns if (table, column) not in known and column not in ignored]
 
@@ -160,11 +144,8 @@ def excluded_names(model, spec):
 
 def unsaved_columns(model, schema, exclude):
     """
-    Fields of the model that neither the saved schema nor the exclude of the
-    column spec name, e.g. added after the policy was saved, left out on
-    purpose or of a type the archive does not support. The saved schema
-    cannot tell them apart, and their values would be deleted without being
-    archived.
+    Fields in neither the saved schema nor the exclude, e.g. added after the
+    policy was saved or left out on purpose: the schema cannot tell them apart.
     """
     return [
         field.attname for field in model._meta.concrete_fields
@@ -173,19 +154,7 @@ def unsaved_columns(model, schema, exclude):
 
 
 class ArchivePolicy(models.Model):
-    """
-    Table that is archived (parquet_archive.archive.archive_tables).
-
-    Rows older than the configured age are written to apache parquet files in
-    the archive storage and then deleted from the table. The config is the
-    dict consumed by the task, in a serializable format:
-    {
-        'rows_per_file': 3000,
-        'filter': {'fields': ['requested_at'], 'keep_for': 3, 'unit': 'months'},
-        'ordering': ['-requested_at'],
-        'schema': {'id': 'String', 'requested_at': 'Datetime', 'amount': 'Decimal(14,2)'}
-    }
-    """
+    """Table whose old rows are written to parquet files and then deleted."""
 
     class TimeUnit(models.TextChoices):
         DAYS = 'days', _('Days')
@@ -206,6 +175,8 @@ class ArchivePolicy(models.Model):
         default=True,
         help_text=_('Only active policies are run by the archive task.')
     )
+    # {'rows_per_file': 3000, 'filter': {'fields': ['requested_at'], 'keep_for': 3, 'unit': 'months'},
+    #  'ordering': ['-requested_at'], 'schema': {'id': 'String', 'requested_at': 'Datetime'}}
     config = models.JSONField(
         _('configuration'),
         help_text=_('Dict consumed by the archive task: rows_per_file, filter, ordering and schema.')
@@ -250,27 +221,22 @@ class ArchivePolicy(models.Model):
         return f'{self.content_type.app_label}.{self.content_type.model}'
 
     def get_filter(self):
-        """
-        Rows where any of the date fields is before the cutoff. The cutoff is
-        calculated when the archive runs.
-        """
+        """Rows where any of the date fields is before the cutoff, calculated at each run."""
         row_filter, fields = self.config['filter'], self.get_filter_fields()
         if not fields:
+            # NOTE: An empty Q() would select (and delete) the whole table
             raise ValueError(f'Archive policy {self} has no date fields in the filter.')
 
         cutoff = timezone.now() - relativedelta(**{row_filter['unit']: row_filter['keep_for']})
         return reduce(operator.or_, (Q(**{f'{field}__lte': cutoff}) for field in fields))
 
     def get_filter_fields(self):
-        """Date fields of the filter: the ones of the column spec in the code, when it has them, or the saved ones."""
         return get_column_spec(self.content_type).get('filter', self.config['filter']['fields'])
 
     def get_dropped_fields(self):
         """
-        Saved columns that are no longer fields of the model, by name (never a
-        path of a relation), e.g. after a RemoveField: the policy skips them,
-        and model_problems stops it while the table still has their column. A
-        column spec with fields replaces the saved columns.
+        Saved columns that are no longer fields of the model, which the policy
+        skips. While the table still has them, model_problems stops it.
         """
         model = self.content_type.model_class()
         if model is None or 'fields' in get_column_spec(self.content_type):
@@ -280,16 +246,10 @@ class ArchivePolicy(models.Model):
         ]
 
     def get_ordering(self):
-        """Ordering of the files: the one of the column spec in the code, when it has one, or the saved one."""
         return get_column_spec(self.content_type).get('ordering', self.config['ordering'])
 
     def claim_indexing(self):
-        """
-        Marks the indexing of the archive files as requested, unless a request
-        is still pending (newer than INDEXING_RETRY_AFTER and not finished
-        yet). Returns whether it marked, so concurrent requests queue the
-        indexing only once.
-        """
+        """Marks the indexing as requested and returns True, or False when a request is still pending."""
         now = timezone.now()
         claimable = (
             Q(indexing_requested_at__isnull=True)
@@ -307,10 +267,8 @@ class ArchivePolicy(models.Model):
 
     def get_index_field(self):
         """
-        Field whose range the admin uses to pick the files of each page: the
-        first of the ordering, when it is a date field of the model itself,
-        not null and saved in the archive. The files are written sorted by it,
-        so each one covers a short stretch of it.
+        Date field that the files are sorted by, so that each one covers a short
+        stretch of it and the admin reads only the files of each page.
         """
         ordering = self.get_ordering()
         if not ordering:
@@ -326,32 +284,18 @@ class ArchivePolicy(models.Model):
         return field.attname
 
     def model_problems(self):
-        """
-        What in the policy no longer matches its model, so its table is not
-        archived until the code or the policy changes: the model removed from
-        the project, a saved column of a relation path removed, a column of
-        the table that no field maps to (see orphan_columns), a field outside
-        the saved columns (without a column spec in the code), a field whose
-        type the archive does not support, a field whose current type does not
-        widen the saved one (see widens; not on PostgreSQL), a field of the
-        filter or of the ordering removed, or a relation that the delete of
-        the archived rows would cascade to or be blocked by (see
-        relations_blocking_delete). Empty when the policy can run. A field
-        whose type changed is archived with its current type (see
-        get_column_types).
-        """
+        """What stops the archive of the table until the code or the policy changes."""
         model = self.content_type.model_class()
         if model is None:
             return ['its model is no longer in the project']
 
         spec = get_column_spec(self.content_type)
-        # NOTE: E005 stops it in the checks, which call_command('migrate') and --skip-checks skip, and the rest reads
-        # the spec as a dict of lists
+        # NOTE: The system checks also report the spec, but call_command and --skip-checks skip them
         problems = spec_format_problems(spec)
         if problems:
             return problems
         problems = spec_problems(model, spec)
-        # NOTE: E004 also stops it only in the checks. The spec is the object of '*' when the model has none of its own
+        # The spec is the object of '*' when the model has none of its own
         if spec.get('ignore_db_columns') and spec is settings.PARQUET_ARCHIVE_COLUMNS.get('*'):
             problems.append(WILDCARD_IGNORED_COLUMNS)
         if 'fields' in spec:
@@ -370,11 +314,10 @@ class ArchivePolicy(models.Model):
                 'deleted without being archived'
             )
         dropped = self.get_dropped_fields()
-        # NOTE: PostgreSQL returns the decimals and dates as the column holds them, so the write guard sees any value
-        # that the current type would cut; the converters of SQLite and Oracle cut them when reading, before the guard
+        # NOTE: PostgreSQL returns the values as the column holds them, and the write guard finds the ones that the type
+        # would cut. The converters of SQLite and Oracle cut them before, when reading
         narrowing_stops = connections[router.db_for_read(model)].vendor != 'postgresql'
-        # NOTE: A column of a policy created by a migration may be anything values() takes, e.g. the name of a
-        # foreign key, pk or a field of a relation
+        # A policy created by a migration may have anything values() takes, e.g. pk, customer or customer__name
         for column in columns:
             if column in dropped:
                 continue
@@ -385,14 +328,12 @@ class ArchivePolicy(models.Model):
                 continue
             saved_type, current_type = self.config['schema'][column], polars_type_for_field(field)
             if current_type is None:
-                # NOTE: Fields with from_db_value (e.g. encrypted) would be archived as the decrypted object
                 problems.append(f'{column} has a type the archive does not support')
             elif narrowing_stops and not widens(saved_type, current_type):
                 problems.append(
                     f'{column} is saved as {saved_type} but the field is now {current_type}, which could cut the values'
                 )
 
-        # NOTE: dict.fromkeys drops the paths both in the filter and in the ordering, and ? is a random ordering
         paths = dict.fromkeys([
             *self.get_filter_fields(),
             *(item.removeprefix('-') for item in self.get_ordering() if item != '?'),
@@ -417,15 +358,11 @@ class ArchivePolicy(models.Model):
         relations = relations_blocking_delete(model)
         if relations:
             problems.append(f'{BLOCKING_RELATIONS}: {", ".join(relations)}')
-        # NOTE: The column spec and the saved columns report the same unsupported field
+        # The column spec and the saved columns report the same unsupported field
         return list(dict.fromkeys(problems))
 
     def get_schema_fields(self):
-        """
-        Schema fields in the order they are declared in the model. Postgres
-        jsonb does not keep the key order, and this order defines the columns
-        of the parquet files.
-        """
+        """Archived columns in the order of the model, since jsonb does not keep the order of the saved ones."""
         schema = self.config['schema']
         model = self.content_type.model_class()
         if model is None:
@@ -440,15 +377,7 @@ class ArchivePolicy(models.Model):
         return [field for field in model_fields if field in schema] + outside_model
 
     def get_column_types(self):
-        """
-        Polars type name of each saved column, in the order of
-        get_schema_fields, from its current field: the types in the schema are
-        the ones of the last save, and a field whose type widened since then
-        is archived with the new one. A column without a current type (its
-        field removed or not supported) keeps the saved one, and
-        model_problems stops the archive of the policy, as it does when the
-        type narrowed.
-        """
+        """Type name of each archived column from its current field, or the saved one when it has none."""
         model = self.content_type.model_class()
         schema = self.config['schema']
         types = {}
@@ -459,7 +388,6 @@ class ArchivePolicy(models.Model):
         return types
 
     def get_archive_info(self):
-        """Builds the dict in the format consumed by archive_tables."""
         types = self.get_column_types()
         return {
             'rows_per_file': self.config['rows_per_file'],

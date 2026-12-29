@@ -28,7 +28,10 @@ from parquet_archive.archive import archive_tables, index_files
 from parquet_archive.conf import get_storage
 from parquet_archive.models import ArchiveFile, ArchivePolicy
 from parquet_archive.query import ArchiveFolder, ArchiveQuery, IndexedQuery
-from tests.base import API_REQUEST_CONFIG, SAVED_COLUMNS, ArchivedRequestsMixin, ArchiveStorageMixin, create_policy
+from tests.base import (
+    API_REQUEST_CONFIG, PAYMENT_CONFIG, SAVED_COLUMNS, ArchivedRequestsMixin, ArchiveStorageMixin, create_policy,
+    save_parquet
+)
 from tests.example.admin import ApiRequestAdmin
 from tests.example.models import ApiRequest, Customer, Order, Payment
 
@@ -43,6 +46,19 @@ ARCHIVE = {DataSourceFilter.parameter_name: DataSourceFilter.ARCHIVE}
 
 def short_date(day):
     return date_format(day, 'SHORT_DATE_FORMAT')
+
+
+def policy_data(**kwargs):
+    return {
+        'active': 'on',
+        'date_fields': ['requested_at'],
+        'keep_for': 3,
+        'unit': 'months',
+        'rows_per_file': 2,
+        'ordering': '-requested_at',
+        'columns': [field for field in API_REQUEST_CONFIG['schema'] if field != 'id'],
+        **kwargs,
+    }
 
 
 class SuperuserMixin:
@@ -79,16 +95,9 @@ class ArchivePolicyAdminTest(SuperuserMixin, TestCase):
         self.assertContains(response, 'lang="pt-BR"')
 
     def test_creates_policy_through_the_admin(self):
-        response = self.client.post(self.add_url, {
-            'content_type': self.content_type.pk,
-            'active': 'on',
-            'date_fields': ['requested_at'],
-            'keep_for': 3,
-            'unit': 'months',
-            'rows_per_file': 3000,
-            'ordering': '-requested_at',
-            'columns': ['requested_at', 'status_code'],
-        })
+        response = self.client.post(
+            self.add_url, policy_data(content_type=self.content_type.pk, columns=['requested_at', 'status_code'])
+        )
 
         self.assertEqual(response.status_code, 302)
         policy = ArchivePolicy.objects.get(content_type=self.content_type)
@@ -100,15 +109,7 @@ class ArchivePolicyAdminTest(SuperuserMixin, TestCase):
         policy = create_policy()
         url = reverse('admin:parquet_archive_archivepolicy_change', args=(policy.pk,))
 
-        response = self.client.post(url, {
-            'active': 'on',
-            'date_fields': ['requested_at'],
-            'keep_for': 2,
-            'unit': 'months',
-            'rows_per_file': 2,
-            'ordering': '-requested_at',
-            'columns': [field for field in API_REQUEST_CONFIG['schema'] if field != 'id'],
-        })
+        response = self.client.post(url, policy_data(keep_for=2))
 
         self.assertEqual(response.status_code, 302)
         policy.refresh_from_db()
@@ -118,15 +119,8 @@ class ArchivePolicyAdminTest(SuperuserMixin, TestCase):
 
     def _activate(self, policy, *columns):
         url = reverse('admin:parquet_archive_archivepolicy_change', args=(policy.pk,))
-        response = self.client.post(url, {
-            'active': 'on',
-            'date_fields': ['requested_at'],
-            'keep_for': 3,
-            'unit': 'months',
-            'rows_per_file': 2,
-            'ordering': '-requested_at',
-            'columns': [*(field for field in API_REQUEST_CONFIG['schema'] if field != 'id'), *columns],
-        }, follow=True)
+        data = policy_data()
+        response = self.client.post(url, {**data, 'columns': [*data['columns'], *columns]}, follow=True)
         return [(message.level_tag, str(message)) for message in response.context['messages']]
 
     @override_settings(PARQUET_ARCHIVE_COLUMNS=SAVED_COLUMNS)
@@ -186,7 +180,6 @@ class ArchivePolicyAdminTest(SuperuserMixin, TestCase):
             self.changelist_url, {'action': 'archive_tables', '_selected_action': [inactive.pk]}, follow=True
         )
 
-        # NOTE: Running it with an empty list would make the task archive every table
         archive_tables_task.delay.assert_not_called()
         self.assertIn('No active policy selected.', [str(m) for m in response.context['messages']])
 
@@ -245,7 +238,6 @@ class ArchivePolicyPermissionsTest(TestCase):
     def test_does_not_list_the_run_action(self):
         response = self.client.get(reverse('admin:parquet_archive_archivepolicy_changelist'))
 
-        # NOTE: Without the run action and the bulk delete no action is left and the selector does not show up
         self.assertIsNone(response.context['action_form'])
 
 
@@ -253,16 +245,8 @@ class ArchivePolicyHistoryTest(SuperuserMixin, TestCase):
 
     def test_records_who_changed_the_policy(self):
         policy = create_policy()
-        url = reverse('admin:parquet_archive_archivepolicy_change', args=(policy.pk,))
 
-        self.client.post(url, {
-            'date_fields': ['requested_at'],
-            'keep_for': 6,
-            'unit': 'months',
-            'rows_per_file': 2,
-            'ordering': '-requested_at',
-            'columns': [field for field in API_REQUEST_CONFIG['schema'] if field != 'id'],
-        })
+        self._save(policy, active='', keep_for=6)
 
         change = LogEntry.objects.get(object_id=policy.pk)
         self.assertEqual(change.action_flag, CHANGE)
@@ -273,16 +257,7 @@ class ArchivePolicyHistoryTest(SuperuserMixin, TestCase):
 
     def _save(self, policy, **data):
         url = reverse('admin:parquet_archive_archivepolicy_change', args=(policy.pk,))
-        self.client.post(url, {
-            'active': 'on',
-            'date_fields': ['requested_at'],
-            'keep_for': 3,
-            'unit': 'months',
-            'rows_per_file': 2,
-            'ordering': '-requested_at',
-            'columns': [field for field in API_REQUEST_CONFIG['schema'] if field != 'id'],
-            **data,
-        })
+        self.client.post(url, policy_data(**data))
         return LogEntry.objects.get(object_id=policy.pk).get_change_message()
 
     def test_records_the_types_that_saving_changed(self):
@@ -484,7 +459,6 @@ class ArchiveAdminIndexTest(SuperuserMixin, ArchivedRequestsMixin, TestCase):
         self.newest_file, self.oldest_file = ArchiveFile.objects.order_by('-max_date').values_list('path', flat=True)
 
     def _period(self, start, end):
-        # NOTE: In the format of the links of the day filter
         field = ApiRequest._meta.get_field('requested_at')
         return {
             **ARCHIVE,
@@ -588,7 +562,7 @@ class ArchiveAdminIndexTest(SuperuserMixin, ArchivedRequestsMixin, TestCase):
     def test_broker_that_refuses_the_indexing_does_not_break_the_page(self):
         ArchivePolicy.objects.update(indexed_at=None)
 
-        # NOTE: The callbacks run when captureOnCommitCallbacks exits, so the log is captured outside of it
+        # The callbacks run when captureOnCommitCallbacks exits, so the log is captured outside of it
         with self.assertLogs('parquet_archive.admin', level='ERROR'), \
                 patch('parquet_archive.admin.index_files_task') as index_files_task, \
                 self.captureOnCommitCallbacks(execute=True):
@@ -664,7 +638,6 @@ class ArchiveAdminIndexTest(SuperuserMixin, ArchivedRequestsMixin, TestCase):
         self.assertEqual(self._ids(response), [self.old_requests[0].id])
 
     def test_file_that_fails_only_when_the_page_is_read_shows_the_error(self):
-        # NOTE: On S3 the files are read only when the page is counted, after the query is built
         read = ArchiveFolder.read
 
         def read_missing_file(folder, sources):
@@ -704,14 +677,11 @@ class ArchiveAdminIndexTest(SuperuserMixin, ArchivedRequestsMixin, TestCase):
         )
 
     def _write_into_the_model_folder(self, pk, requested_at):
-        columns = {
+        save_parquet(f'{uuid4()}.parquet', {
             'id': [str(pk)],
             'requested_at': [timezone.make_aware(requested_at).astimezone(dt_timezone.utc)],
             'success': [False],
-        }
-        file = io.BytesIO()
-        pl.DataFrame(columns).write_parquet(file)
-        get_storage().save(f'apirequest/{uuid4()}.parquet', file)
+        })
 
     def test_files_outside_the_index_only_show_up_after_indexing(self):
         old = uuid4()
@@ -731,7 +701,6 @@ class ArchiveAdminIndexTest(SuperuserMixin, ArchivedRequestsMixin, TestCase):
         filters = [spec for spec in cl.filter_specs if getattr(spec, 'field_path', None) == 'requested_at']
         self.assertEqual([type(list_filter) for list_filter in filters], [ArchiveDayFilter])
         choices = list(filters[0].choices(cl))
-        # NOTE: The newest file has the requests of months 5 and 4, so it covers every day between them
         covered = [self.days[1] + timedelta(days=days) for days in range((self.days[2] - self.days[1]).days + 1)]
         shown_month = [day for day in reversed(covered) if day.month == self.days[2].month]
         expected = [
@@ -791,8 +760,7 @@ class ArchiveAdminIndexTest(SuperuserMixin, ArchivedRequestsMixin, TestCase):
 
     def test_lists_and_details_the_values_written_before_fields_changed_type(self):
         pk, day = uuid4(), self.days[0] - timedelta(days=10)
-        file = io.BytesIO()
-        pl.DataFrame({
+        save_parquet('20990101T000000_old_types.parquet', {
             'id': [str(pk)],
             'requested_at': [timezone.make_aware(datetime.combine(day, time(12))).astimezone(dt_timezone.utc)],
             'status_code': ['abc'],
@@ -800,8 +768,7 @@ class ArchiveAdminIndexTest(SuperuserMixin, ArchivedRequestsMixin, TestCase):
             'success': ['maybe'],
             'customer_id': ['abc'],
             'removed_field': ['old value'],
-        }).write_parquet(file)
-        get_storage().save('apirequest/20990101T000000_old_types.parquet', file)
+        })
         index_files()
 
         response = self.client.get(self.url, self._period(day, day))
@@ -816,13 +783,11 @@ class ArchiveAdminIndexTest(SuperuserMixin, ArchivedRequestsMixin, TestCase):
 
     def test_detail_of_a_row_whose_primary_key_the_field_no_longer_converts(self):
         day = self.days[0] - timedelta(days=10)
-        file = io.BytesIO()
-        pl.DataFrame({
+        save_parquet(f'{uuid4()}.parquet', {
             'id': ['legacy-1'],
             'requested_at': [timezone.make_aware(datetime.combine(day, time(12))).astimezone(dt_timezone.utc)],
             'url': ['https://legacy.example/'],
-        }).write_parquet(file)
-        get_storage().save(f'apirequest/{uuid4()}.parquet', file)
+        })
         index_files()
 
         cl = self.client.get(self.url, self._period(day, day)).context['cl']
@@ -919,12 +884,7 @@ class ArchiveAdminDateIndexTest(SuperuserMixin, ArchiveStorageMixin, TestCase):
 
     def setUp(self):
         super().setUp()
-        create_policy(Payment, config={
-            'rows_per_file': 1,
-            'filter': {'fields': ['paid_on'], 'keep_for': 1, 'unit': 'days'},
-            'ordering': ['-paid_on'],
-            'schema': {'id': 'Int64', 'paid_on': 'Date', 'description': 'String'},
-        })
+        create_policy(Payment, config=PAYMENT_CONFIG)
         self.payments = [
             Payment.objects.create(paid_on=date(2025, 1, day), description=f'payment {day}') for day in (10, 11, 12)
         ]

@@ -1,4 +1,3 @@
-import io
 import json
 import posixpath
 import tempfile
@@ -27,7 +26,9 @@ from parquet_archive.query import (
     _s3_storage_options, file_groups, period_bounds
 )
 from parquet_archive.schema import start_of_day
-from tests.base import API_REQUEST_CONFIG, SAVED_COLUMNS, ArchivedRequestsMixin, ArchiveStorageMixin, create_policy
+from tests.base import (
+    API_REQUEST_CONFIG, SAVED_COLUMNS, ArchivedRequestsMixin, ArchiveStorageMixin, create_policy, save_parquet
+)
 from tests.example.models import ApiRequest, Customer
 
 
@@ -49,9 +50,7 @@ class ArchiveQueryTest(ArchivedRequestsMixin, TestCase):
 
     def test_also_reads_files_written_straight_into_the_model_folder(self):
         old = uuid4()
-        file = io.BytesIO()
-        pl.DataFrame({'id': [str(old)], 'status_code': [404], 'success': [False]}).write_parquet(file)
-        get_storage().save(f'apirequest/{uuid4()}.parquet', ContentFile(file.getvalue()))
+        save_parquet(f'{uuid4()}.parquet', {'id': [str(old)], 'status_code': [404], 'success': [False]})
 
         rows = {row.id: row for row in ArchiveQuery(ApiRequest)}
 
@@ -629,12 +628,10 @@ class IndexedQueryTest(ArchiveStorageMixin, TestCase):
             ApiRequest.objects.create(requested_at=start - timedelta(days=days * 3), status_code=days)
         archive_tables()
         self.late = uuid4()
-        late_file = io.BytesIO()
-        pl.DataFrame({
+        save_parquet('20250101T000000_late.parquet', {
             'id': [str(self.late)], 'requested_at': [start - timedelta(days=7)], 'status_code': [100],
             'success': [False],
-        }).write_parquet(late_file)
-        get_storage().save('apirequest/20250101T000000_late.parquet', ContentFile(late_file.getvalue()))
+        })
         index_files()
         self.files = list(
             ArchiveFile.objects.order_by('-max_date').values_list('path', 'rows', 'min_date', 'max_date', named=True)

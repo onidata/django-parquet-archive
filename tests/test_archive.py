@@ -1,4 +1,3 @@
-import io
 import json
 import posixpath
 from datetime import date, datetime, timedelta, timezone as dt_timezone
@@ -32,7 +31,9 @@ from parquet_archive.models import ArchiveFile, ArchivePolicy
 from parquet_archive.query import ArchiveFolder
 from parquet_archive.schema import TIMESTAMPED_FILE_REGEX
 from parquet_archive.tasks import archive_tables_task, index_files_task
-from tests.base import API_REQUEST_CONFIG, SAVED_COLUMNS, ArchiveStorageMixin, create_policy
+from tests.base import (
+    API_REQUEST_CONFIG, PAYMENT_CONFIG, SAVED_COLUMNS, ArchiveStorageMixin, create_policy, save_parquet
+)
 from tests.example.models import ApiRequest, Attachment, Customer, Delivery, Event, Order, Payment, Tag
 
 
@@ -62,12 +63,7 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         return files, pl.concat(frames)
 
     def test_policy_that_fails_does_not_stop_the_others(self):
-        create_policy(Payment, config={
-            'rows_per_file': 10,
-            'filter': {'fields': ['gone_on'], 'keep_for': 1, 'unit': 'days'},
-            'ordering': ['-paid_on'],
-            'schema': {'id': 'Int64', 'paid_on': 'Date', 'description': 'String'},
-        })
+        create_policy(Payment, config={**PAYMENT_CONFIG, 'ordering': ['-gone_on']})
 
         with self.assertLogs('parquet_archive.archive', level='ERROR') as logs, \
                 self.assertRaises(ArchiveError) as raised:
@@ -122,7 +118,6 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         policy = ArchivePolicy.objects.get()
         policy.config['schema'][column] = saved_type
         policy.save()
-        # NOTE: A code rollback that keeps the migration, so the database still has the values of the saved type
         with connection.cursor() as cursor:
             cursor.execute(
                 f'UPDATE example_apirequest SET {column} = %s WHERE id = %s',
@@ -149,7 +144,6 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         policy = ArchivePolicy.objects.get()
         policy.config['schema'][column] = saved_type
         policy.save()
-        # NOTE: A code rollback that keeps the migration, so the database still has the values of the saved type
         with connection.cursor() as cursor:
             cursor.execute('SET CONSTRAINTS ALL IMMEDIATE')
             cursor.execute(f'ALTER TABLE example_apirequest ALTER COLUMN {column} TYPE {database_type}')
@@ -171,12 +165,7 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         self.assertFalse([line for line in logs.output if 'started' not in line and 'finished' not in line])
 
     def test_soft_time_limit_stops_the_run_before_the_next_tables(self):
-        create_policy(Payment, config={
-            'rows_per_file': 1,
-            'filter': {'fields': ['paid_on'], 'keep_for': 1, 'unit': 'days'},
-            'ordering': ['-paid_on'],
-            'schema': {'id': 'Int64', 'paid_on': 'Date', 'description': 'String'},
-        })
+        create_policy(Payment, config=PAYMENT_CONFIG)
         Payment.objects.create(paid_on=date(2020, 1, 1))
 
         with patch('parquet_archive.archive._write_parquet', side_effect=SoftTimeLimitExceeded), \
@@ -187,7 +176,6 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
 
     def test_values_that_the_archive_types_would_change_are_not_archived(self):
         ApiRequest.objects.filter(pk=self.old_requests[0].pk).update(amount=Decimal('10.55'))
-        # NOTE: The field types of the model, while the database columns are still the old ones
         types = {**ArchivePolicy.objects.get().get_column_types(), 'amount': 'Decimal(14,1)', 'requested_at': 'Date'}
 
         with patch.object(ArchivePolicy, 'get_column_types', return_value=types), \
@@ -204,7 +192,6 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
 
     def test_values_that_polars_refuses_are_not_archived_nor_logged(self):
         ApiRequest.objects.filter(pk=self.old_requests[0].pk).update(status_code=987654321)
-        # NOTE: The field is now text, while the database column is still an integer
         types = {**ArchivePolicy.objects.get().get_column_types(), 'status_code': 'String'}
 
         with patch.object(ArchivePolicy, 'get_column_types', return_value=types), \
@@ -219,19 +206,14 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         self.assertIsNone(raised.exception.__cause__.__context__)
 
     def test_decimal_nan_stops_only_its_policy(self):
-        create_policy(Payment, config={
-            'rows_per_file': 10,
-            'filter': {'fields': ['paid_on'], 'keep_for': 1, 'unit': 'days'},
-            'ordering': ['-paid_on'],
-            'schema': {'id': 'Int64', 'paid_on': 'Date', 'description': 'String'},
-        })
+        create_policy(Payment, config=PAYMENT_CONFIG)
         Payment.objects.create(paid_on=date(2020, 1, 1))
-        to_parquet_value = archive._to_parquet_value
+        file_value = archive._file_value
 
-        def nan_amount(value):
-            return Decimal('NaN') if isinstance(value, Decimal) else to_parquet_value(value)
+        def nan_amount(info, row, column):
+            return Decimal('NaN') if column == 'amount' else file_value(info, row, column)
 
-        with patch.object(archive, '_to_parquet_value', nan_amount), \
+        with patch.object(archive, '_file_value', nan_amount), \
                 self.assertLogs('parquet_archive.archive', level='ERROR') as logs, self.assertRaises(ArchiveError):
             archive_tables()
 
@@ -239,13 +221,7 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         self.assertIn('The values of amount have a decimal NaN or infinity', logs.output[0])
 
     def test_panic_of_polars_stops_the_run(self):
-        # NOTE: polars turns a signal (e.g. the soft time limit) received while it converts the values into a panic
-        create_policy(Payment, config={
-            'rows_per_file': 10,
-            'filter': {'fields': ['paid_on'], 'keep_for': 1, 'unit': 'days'},
-            'ordering': ['-paid_on'],
-            'schema': {'id': 'Int64', 'paid_on': 'Date', 'description': 'String'},
-        })
+        create_policy(Payment, config=PAYMENT_CONFIG)
         Payment.objects.create(paid_on=date(2020, 1, 1))
 
         with patch.object(archive.pl, 'DataFrame', side_effect=PanicException('interrupted')), \
@@ -344,8 +320,6 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
             tracebacks.append(tracebacks[-1].tb_next)
         file_frame = next(tb.tb_frame for tb in tracebacks if tb.tb_frame.f_code.co_name == '_write_and_delete')
         self.assertNotIn('data_frame', file_frame.f_locals)
-
-        # NOTE: The rows of the first file were already deleted, those of the second are still in the database
         self.assertEqual(ApiRequest.objects.count(), 2)
 
         archive_tables()
@@ -526,7 +500,7 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         ArchivePolicy.objects.update(config={**API_REQUEST_CONFIG, 'rows_per_file': 3000})
         ApiRequest.objects.all().delete()
         now = timezone.now()
-        # NOTE: The newest has the largest id, so the order of the policy is the reverse of the order of the pks
+        # The order of the policy is the reverse of the order of the pks
         requests = [
             ApiRequest.objects.create(
                 id=UUID(int=number), requested_at=now - relativedelta(months=7 - number), body=f'body {number}'
@@ -558,7 +532,7 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
             archive_tables()
 
         cursor_sql = next(query['sql'] for query in queries.captured_queries if 'archive_text_bytes' in query['sql'])
-        # NOTE: The only mention of the column is the one inside the expression of its size
+        # Only inside the expression of its size
         self.assertEqual(cursor_sql.split(' FROM ')[0].count('"body"'), 1)
 
     def test_keeps_the_foreign_key_to_a_row_archived_in_an_earlier_file(self):
@@ -912,11 +886,6 @@ class IndexFilesTest(ArchiveStorageMixin, TestCase):
     def _registered(self):
         return sorted(ArchiveFile.objects.values_list('path', 'rows', 'field', 'min_date', 'max_date'))
 
-    def _save_parquet(self, name, columns):
-        file = io.BytesIO()
-        pl.DataFrame(columns).write_parquet(file)
-        get_storage().save(f'apirequest/{name}', ContentFile(file.getvalue()))
-
     def test_registers_the_files_written_before_the_index(self):
         ArchiveFile.objects.all().delete()
 
@@ -936,7 +905,7 @@ class IndexFilesTest(ArchiveStorageMixin, TestCase):
     def test_indexes_and_removes_more_files_than_a_batch(self):
         ArchiveFile.objects.all().delete()
         for index in range(3):
-            self._save_parquet(f'20250101T00000{index}_x.parquet', {
+            save_parquet(f'20250101T00000{index}_x.parquet', {
                 'id': ['x'], 'requested_at': [datetime(2025, 1, 1, tzinfo=dt_timezone.utc)]
             })
         ArchiveFile.objects.bulk_create(
@@ -985,7 +954,7 @@ class IndexFilesTest(ArchiveStorageMixin, TestCase):
 
     def test_also_indexes_the_daily_folders_of_older_versions(self):
         requested_at = datetime(2025, 1, 10, 12, tzinfo=dt_timezone.utc)
-        self._save_parquet('requested_at=2025-01-10/20250410T000000_x.parquet', {
+        save_parquet('requested_at=2025-01-10/20250410T000000_x.parquet', {
             'id': ['x'], 'requested_at': [requested_at]
         })
 
@@ -997,14 +966,14 @@ class IndexFilesTest(ArchiveStorageMixin, TestCase):
         )
 
     def test_file_without_the_index_field_is_registered_without_range(self):
-        self._save_parquet('20250101T000000_old.parquet', {'id': ['x', 'y']})
+        save_parquet('20250101T000000_old.parquet', {'id': ['x', 'y']})
 
         index_files()
 
         self.assertIn(('20250101T000000_old.parquet', 2, 'requested_at', None, None), self._registered())
 
     def test_datetime_without_time_zone_is_utc(self):
-        self._save_parquet('20250101T000000_naive.parquet', {'id': ['x'], 'requested_at': [datetime(2025, 1, 10, 12)]})
+        save_parquet('20250101T000000_naive.parquet', {'id': ['x'], 'requested_at': [datetime(2025, 1, 10, 12)]})
 
         index_files()
 
@@ -1014,7 +983,7 @@ class IndexFilesTest(ArchiveStorageMixin, TestCase):
         )
 
     def test_reads_the_files_with_other_column_types_in_the_same_batch(self):
-        self._save_parquet('20250101T000000_naive.parquet', {
+        save_parquet('20250101T000000_naive.parquet', {
             'id': ['x'], 'requested_at': [datetime(2025, 1, 10, 12)], 'status_code': ['abc']
         })
         ArchiveFile.objects.all().delete()
@@ -1036,12 +1005,7 @@ class IndexFilesTest(ArchiveStorageMixin, TestCase):
         self.assertIn('apirequest/20250101T000000_broken.parquet could not be indexed', logs.output[0])
 
     def test_policy_that_fails_does_not_stop_the_others(self):
-        payment_policy = create_policy(Payment, config={
-            'rows_per_file': 1,
-            'filter': {'fields': ['paid_on'], 'keep_for': 1, 'unit': 'days'},
-            'ordering': ['-paid_on'],
-            'schema': {'id': 'Int64', 'paid_on': 'Date', 'description': 'String'},
-        })
+        payment_policy = create_policy(Payment, config=PAYMENT_CONFIG)
         index_policy_files = archive._index_policy_files
 
         def fail_on_the_requests(policy):
@@ -1070,12 +1034,7 @@ class IndexFilesTest(ArchiveStorageMixin, TestCase):
         self.assertIsNone(ArchivePolicy.objects.get().indexed_at)
 
     def test_soft_time_limit_stops_the_indexing_before_the_next_tables(self):
-        create_policy(Payment, config={
-            'rows_per_file': 1,
-            'filter': {'fields': ['paid_on'], 'keep_for': 1, 'unit': 'days'},
-            'ordering': ['-paid_on'],
-            'schema': {'id': 'Int64', 'paid_on': 'Date', 'description': 'String'},
-        })
+        create_policy(Payment, config=PAYMENT_CONFIG)
 
         with patch.object(ArchiveFolder, 'paths', side_effect=SoftTimeLimitExceeded), \
                 self.assertRaises(SoftTimeLimitExceeded):

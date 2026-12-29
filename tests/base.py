@@ -1,3 +1,4 @@
+import io
 from copy import deepcopy
 from datetime import date, datetime
 from decimal import Decimal
@@ -8,8 +9,11 @@ from dateutil.relativedelta import relativedelta
 
 from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
+from django.core.files.base import ContentFile
 from django.utils import timezone
 
+from parquet_archive.archive import archive_tables, index_files
+from parquet_archive.conf import get_storage
 from parquet_archive.models import ArchivePolicy
 from tests.example.models import ApiRequest, Customer
 
@@ -36,9 +40,13 @@ API_REQUEST_CONFIG = {
     },
 }
 
+PAYMENT_CONFIG = {
+    'rows_per_file': 1,
+    'filter': {'fields': ['paid_on'], 'keep_for': 1, 'unit': 'days'},
+    'ordering': ['-paid_on'],
+    'schema': {'id': 'Int64', 'paid_on': 'Date', 'description': 'String'},
+}
 
-# NOTE: The saved columns decide which fields are archived, and only external_code, of a type the archive does not
-# support, is left out in the code
 SAVED_COLUMNS = {'example.apirequest': {'exclude': ['external_code']}}
 
 
@@ -50,8 +58,14 @@ def create_policy(model=ApiRequest, config=None, **kwargs):
     )
 
 
+def save_parquet(path, columns):
+    file = io.BytesIO()
+    pl.DataFrame(columns).write_parquet(file)
+    get_storage().save(f'apirequest/{path}', ContentFile(file.getvalue()))
+
+
 class ArchiveStorageMixin:
-    """New in-memory storage for each test, used by the archive and by the query."""
+    """New in-memory storage for each test."""
 
     def setUp(self):
         super().setUp()
@@ -72,8 +86,6 @@ class ArchivedRequestsMixin(ArchiveStorageMixin):
     archive_config = API_REQUEST_CONFIG
 
     def setUp(self):
-        from parquet_archive.archive import archive_tables, index_files
-
         super().setUp()
         create_policy(config=self.archive_config)
         now = timezone.now()

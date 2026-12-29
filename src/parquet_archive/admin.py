@@ -47,27 +47,26 @@ SCHEMA_READ_ATTEMPTS = 5
 
 
 def _start_of_day(field, day):
-    """Start of the day in the field type: the date, or midnight in the project time zone (in UTC) for DateTimeField."""
+    """Start of the day in the type of the field."""
     if not isinstance(field, models.DateTimeField):
         return day
     if not settings.USE_TZ:
         return start_of_day(day)
-    # NOTE: polars does not compare the column written in UTC with a datetime in the project's named time zone
+    # NOTE: polars does not compare the column, which is in UTC, with a datetime in another time zone
     return start_of_day(day).astimezone(dt_timezone.utc)
 
 
 def _queue_indexing(policy):
-    """Queues the indexing of the policy's archive files, releasing the request when the broker refuses it."""
     try:
         index_files_task.delay(model_names=[policy.content_type.model])
     except Exception:
-        # NOTE: Each broker raises its own errors, and without the request the next page view queues it again
+        # Each broker raises its own errors, and without the request the next page view queues it again
         logger.exception('The indexing of the archive files of %s could not be queued.', policy)
         ArchivePolicy.objects.filter(pk=policy.pk).update(indexing_requested_at=None)
 
 
 def _covered_days(files):
-    """Days (in the project time zone) that the ranges of the archive files cover, from newest to oldest."""
+    """Days that the files cover, from newest to oldest."""
     days = set()
     for file in files:
         day, last_day = day_of(file.min_date), day_of(file.max_date)
@@ -78,7 +77,7 @@ def _covered_days(files):
 
 
 def _is_period_only(field, lookups):
-    """Whether the lookups only bound the date field, one value each, which the index counts without reading."""
+    """Whether the lookups only bound the date field, which the index counts without reading the files."""
     for lookup, values in lookups.items():
         values = values if isinstance(values, (list, tuple)) else [values]
         name, _separator, lookup_type = lookup.partition(LOOKUP_SEP)
@@ -88,10 +87,7 @@ def _is_period_only(field, lookups):
 
 
 class DataSourceFilter(admin.SimpleListFilter):
-    """
-    Switches the changelist between the database rows and the archived rows.
-    The actual switch is done by ArchiveAdminMixin.get_changelist.
-    """
+    """Database or archive, which ArchiveAdminMixin.get_changelist switches."""
 
     title = gettext_lazy('data source')
     parameter_name = 'data_source'
@@ -122,7 +118,7 @@ class DataSourceFilter(admin.SimpleListFilter):
 
 
 class ArchiveDayFilter(FieldListFilter):
-    """Filter of the index field with the months and the days of the shown month that the archive files cover."""
+    """Months that the archive files cover, and the days of the month shown."""
 
     def __init__(self, field, request, params, model, model_admin, field_path):
         self.lookup_kwarg_since = f'{field_path}__gte'
@@ -165,20 +161,10 @@ class ArchiveDayFilter(FieldListFilter):
 
 
 class ArchiveChangeList(ChangeList):
-    """ChangeList that lists the archived rows (parquet files) instead of the database."""
+    """ChangeList of the archived rows."""
 
     def get_queryset(self, request, exclude_parameters=None):
-        """
-        With an index field (ArchivePolicy.get_index_field), the files come
-        from ArchiveFile: without other filters, search or ordering, it counts
-        by the index and reads only the files of the page (IndexedQuery).
-        Otherwise it reads the files of the period, up to get_max_files(), the
-        most recent ones first. Without an index field it reads every file.
-
-        Field filters, search and ordering are translated by ArchiveQuery, and
-        whatever is not in the archive columns is ignored with a warning.
-        """
-        # NOTE: Facets and date_hierarchy run aggregations on the database, and list_editable saves the rows in it
+        # Facets and date_hierarchy run aggregations on the database, and list_editable saves the rows in it
         self.add_facets = self.is_facets_optional = False
         self.list_editable = ()
         (
@@ -199,8 +185,6 @@ class ArchiveChangeList(ChangeList):
         ordering = self.get_ordering(request, self.root_queryset)
         has_ordering = ORDER_VAR in self.params or self.model_admin.get_ordering(request) or self.lookup_opts.ordering
         if self.index_field and not has_ordering:
-            # NOTE: Without an ordering of the admin or of the model, the archive is listed by the index field, which
-            # is how the files are written
             ordering = [f'-{self.index_field}', *ordering]
 
         try:
@@ -229,7 +213,7 @@ class ArchiveChangeList(ChangeList):
             except UnsupportedLookup:
                 ignored_filters.append(str(list_filter.title))
 
-        # NOTE: URL lookups were already validated against the model by get_filters
+        # Already validated against the model by get_filters
         for lookup, values in remaining_lookup_params.items():
             try:
                 query = query.apply_lookups({lookup: values})
@@ -256,14 +240,14 @@ class ArchiveChangeList(ChangeList):
     def _indexed_query(self, request, policy, lookups, ordering):
         field = self.model._meta.get_field(self.index_field)
         table_files = ArchiveFile.objects.filter(content_type=policy.content_type)
-        self._check_the_index(request, policy, table_files, field)
+        self._check_index(request, policy, table_files, field)
         files = list(
             table_files.filter(field=field.attname, min_date__isnull=False)
             .order_by('-max_date')
             .values_list('path', 'rows', 'min_date', 'max_date', named=True)
         )
         self.archive_days = _covered_days(files)
-        # NOTE: Each page reads only a few files, and the newest one has every column (old files get the new ones empty)
+        # NOTE: The columns of the newest file, since a page may read only files that do not have the new ones
         folder = ArchiveFolder(self.model, self._newest_schema(files))
         self.root_queryset = IndexedQuery(self.model, folder, files)
 
@@ -274,25 +258,19 @@ class ArchiveChangeList(ChangeList):
             if (start is None or file.max_date >= start) and (end is None or file.min_date < end)
         ]
 
-        sorts_by_the_index = isinstance(ordering[0], str) and ordering[0].removeprefix('-') == field.attname
-        if _is_period_only(field, lookups) and not self.query and sorts_by_the_index:
+        sorts_by_index = isinstance(ordering[0], str) and ordering[0].removeprefix('-') == field.attname
+        if _is_period_only(field, lookups) and not self.query and sorts_by_index:
             return IndexedQuery(self.model, folder, period_files, (start, end), lookups, ordering)
         return ArchiveQuery(self.model, folder, folder.load(self._limit_files(request, field, period_files)))
 
-    def _check_the_index(self, request, policy, table_files, field):
-        """
-        Queues the indexing of the archive files, without a manual step, when
-        the table was never indexed (e.g. right after the upgrade) or has files
-        indexed by another field (the ordering changed), and warns about the
-        files left out of the listing.
-        """
+    def _check_index(self, request, policy, table_files, field):
+        """Queues the indexing when it is missing, and warns about the files left out of the listing."""
         left_out = table_files.aggregate(
             other_field=Count('pk', filter=~Q(field=field.attname)),
             without_date=Count('pk', filter=Q(field=field.attname, min_date__isnull=True)),
         )
         if policy.indexed_at is None or left_out['other_field']:
             if policy.claim_indexing():
-                # NOTE: After the commit, so the worker does not run before the request is saved
                 transaction.on_commit(partial(_queue_indexing, policy))
             messages.warning(request, _(
                 'The archive files of this table are being indexed, so the listing may be missing some of them for '
@@ -315,13 +293,12 @@ class ArchiveChangeList(ChangeList):
             try:
                 return folder.read_schema(file_path)
             except READ_ERRORS as error:
-                # NOTE: A file removed from the storage stays in the index until the next indexing, and only the
-                # pages that read it show the error
+                # A file removed from the storage stays in the index until the next indexing
                 read_error = error
         raise read_error
 
     def _unreadable_files(self, request):
-        """Empty query instead of the rows, with an error message, when an archive file could not be read."""
+        """Empty query, with an error message."""
         logger.exception('Archive files of %s could not be read.', self.opts.label)
         if self.index_field:
             messages.error(request, _(
@@ -333,16 +310,13 @@ class ArchiveChangeList(ChangeList):
 
         folder = ArchiveFolder(self.model)
         empty = ArchiveQuery(self.model, folder, folder.read([]))
-        # NOTE: The total of the index does not read the files and stays right
+        # The total of the index does not read the files
         if not isinstance(getattr(self, 'root_queryset', None), IndexedQuery):
             self.root_queryset = empty
         return empty
 
     def _limit_files(self, request, field, files):
-        """
-        Paths of the files of the period, or of its most recent groups up to
-        get_max_files(), with a link to continue before them.
-        """
+        """Paths of the most recent files, up to get_max_files(), with a link to continue before them."""
         max_files = get_max_files()
         if len(files) <= max_files:
             return [file.path for file in files]
@@ -352,8 +326,8 @@ class ArchiveChangeList(ChangeList):
             paths += [file.path for file in group.files]
             if len(paths) >= max_files:
                 break
-        # NOTE: Groups do not overlap, so the files left out only have rows before the oldest one read. A date
-        # field saves its days as their midnight
+        # NOTE: Groups do not overlap, so the files left out only have rows before the oldest one read. The index has
+        # the days of a date field as their midnight
         before = group.min_date if isinstance(field, models.DateTimeField) else day_of(group.min_date)
         continue_url = self.get_query_string({
             f'{field.attname}__lt': str(before), f'{field.attname}__lte': None, PAGE_VAR: None,
@@ -370,20 +344,19 @@ class ArchiveChangeList(ChangeList):
         try:
             super().get_results(request)
         except READ_ERRORS:
-            # NOTE: On S3 the files are only read here, when the page is counted and sliced
+            # On S3 the files are only read here, when the page is counted and sliced
             self.queryset = self._unreadable_files(request)
             super().get_results(request)
 
         for result in self.result_list:
             for attname, value in getattr(result, RAW_VALUES).items():
-                # NOTE: The list shows the value kept as it is in the file with the model field, which fails for some
-                # types (e.g. text in a BooleanField), and then the value only shows up in the detail
+                # NOTE: The list fails with a value that the field cannot show, e.g. text in a BooleanField
                 try:
                     display_for_field(value, self.lookup_opts.get_field(attname), '')
                 except (AttributeError, KeyError, TypeError, ValueError):
                     setattr(result, attname, None)
 
-        # NOTE: Replaces select_related, which does not exist for instances read from parquet
+        # The select_related of the instances read from parquet
         relations = []
         select_related = self.list_select_related if isinstance(self.list_select_related, (list, tuple)) else ()
         for field_name in [*self.list_display, *select_related]:
@@ -401,13 +374,13 @@ class ArchiveChangeList(ChangeList):
             args=(quote(getattr(result, self.pk_attname)),),
             current_app=self.model_admin.admin_site.name,
         )
-        # NOTE: With the date of the row the detail reads only the files whose range has it
+        # The detail reads only the files whose range has the date
         value = getattr(result, self.index_field) if self.index_field else None
         return f'{url}?{urlencode({"at": value.isoformat()})}' if isinstance(value, date) else url
 
 
 class ArchiveAdminMixin:
-    """Adds the "Data source" filter, which lists the archived rows read-only (see ArchiveChangeList)."""
+    """Adds the "Data source" filter, which lists the archived rows read-only."""
 
     def is_archive(self, request):
         return request.GET.get(DataSourceFilter.parameter_name) == DataSourceFilter.ARCHIVE
@@ -417,14 +390,13 @@ class ArchiveAdminMixin:
         if not self.is_archive(request):
             return [DataSourceFilter, *list_filter]
 
-        # NOTE: Custom filters only know how to filter database querysets
+        # Custom filters only filter querysets
         list_filter = [item for item in list_filter if not callable(item)]
         _policy, index_field = ArchivePolicy.get_with_index_field(self.model)
         if index_field is None:
             return [DataSourceFilter, *list_filter]
 
-        # NOTE: The shortcuts of the default date filter (today, this month...) count from today, and the archive
-        # only has old rows
+        # The default date filter only has shortcuts for recent rows (today, this month...)
         other_filters = [
             item for item in list_filter if (item if isinstance(item, str) else item[0]) != index_field
         ]
@@ -435,8 +407,7 @@ class ArchiveAdminMixin:
             return ArchiveChangeList
         return super().get_changelist(request, **kwargs)
 
-    # NOTE: Django 6.1 only passes action_location when it is in the signature, and before it the parameter does not
-    # exist
+    # NOTE: Django 6.1 only passes action_location when it is in the signature, and older versions do not take it
     def get_actions(self, request, action_location=None):
         if self.is_archive(request):
             return {}
@@ -476,8 +447,6 @@ class ArchiveAdminMixin:
         changelist_params = {DataSourceFilter.parameter_name: DataSourceFilter.ARCHIVE}
         paths = None
         if index_field:
-            # NOTE: The changelist link carries the date of the row, and the files whose range has it are the only
-            # ones read
             date_field = self.model._meta.get_field(index_field)
             try:
                 at, _end = index_range(date_field.to_python(request.GET['at']))
@@ -500,15 +469,13 @@ class ArchiveAdminMixin:
             try:
                 query = query.apply_lookups({'pk': [unquote(object_id)]})
             except CONVERSION_ERRORS:
-                # NOTE: A primary key the field no longer converts (written before it changed type) is looked up as
-                # it is in the file, as the list links to it
+                # A primary key written before the field changed type is looked up as it is in the file
                 pk_column = pl.col(self.opts.pk.attname).cast(pl.String)
                 query = ArchiveQuery(
                     self.model, folder, query.frame.filter(pk_column == unquote(object_id)), query.columns
                 )
             rows = query[:1]
         except READ_ERRORS:
-            # NOTE: Like the admin with an object that no longer exists, it goes back to the list with the message
             logger.exception('Archive file of a row of %s could not be read.', self.opts.label)
             if index_field:
                 messages.error(request, _(
@@ -534,7 +501,7 @@ class ArchiveAdminMixin:
                 for field in self.opts.concrete_fields
                 if field.attname in query.columns and field.name not in exclude
             ] + [
-                # NOTE: Columns of fields removed from the model (or renamed) are shown with the name in the file
+                # Columns of the fields removed from the model
                 (name, display_for_value(value, self.get_empty_value_display()))
                 for name, value in getattr(rows[0], EXTRA_COLUMNS).items()
             ],
@@ -589,21 +556,20 @@ class ArchivePolicyAdmin(admin.ModelAdmin):
         return request.user.is_superuser
 
     def get_fieldsets(self, request, obj=None):
-        # NOTE: Without the model (removed from the project) the configuration is kept and only active can change
+        # Of a model removed from the project only active can change
         if obj and (not self.has_change_permission(request, obj) or obj.content_type.model_class() is None):
             fields = ('content_type', 'active', 'get_config', 'run_started_at', 'run_finished_at', 'indexed_at')
             return ((None, {'fields': fields}),)
         return super().get_fieldsets(request, obj)
 
     def get_readonly_fields(self, request, obj=None):
-        # NOTE: Changing the model of an existing policy would leave the schema inconsistent
+        # The saved schema is of the model
         return self.readonly_fields + (('content_type',) if obj else ())
 
     def construct_change_message(self, request, form, formsets, add=False):
         if add:
             return super().construct_change_message(request, form, formsets, add)
-        # NOTE: The configuration fields only build the config, so the history records what changed in it instead,
-        # including the types of the columns, which no field shows. Like the admin, it is recorded in English.
+        # The history has what changed in the config, including the types that no field shows. In English like the admin
         with translation_override(None):
             fields = [str(form.fields[name].label) for name in form.changed_data if name not in CONFIGURATION_FIELDS]
         changes = [*fields, *form.config_changes()]
@@ -611,8 +577,7 @@ class ArchivePolicyAdmin(admin.ModelAdmin):
 
     def save_model(self, request, obj, form, change):
         super().save_model(request, obj, form, change)
-        # NOTE: A warning and not an error of the form: most of the problems (e.g. a field outside the saved columns)
-        # are fixed in PARQUET_ARCHIVE_COLUMNS, and otherwise only the log of the task would tell
+        # Not an error of the form: most of the problems are fixed in PARQUET_ARCHIVE_COLUMNS
         problems = obj.model_problems() if obj.active and obj.content_type.model_class() else []
         if problems:
             self.message_user(

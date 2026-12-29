@@ -1,7 +1,6 @@
 'use strict';
 {
-    // NOTE: On creation the field choices depend on the chosen model, so the form is
-    // reloaded with ?content_type=<id> (the admin uses the URL parameters as initial values)
+    // The field choices depend on the model, which the admin takes from ?content_type=<id> as the initial value
     window.addEventListener('load', function() {
         const contentType = document.getElementById('id_content_type');
         if (!contentType) {

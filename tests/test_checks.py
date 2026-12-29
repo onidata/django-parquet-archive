@@ -10,7 +10,7 @@ from django.test import TestCase
 
 from parquet_archive.checks import check_archive_policies
 from parquet_archive.models import ArchivePolicy
-from tests.base import API_REQUEST_CONFIG, create_policy
+from tests.base import API_REQUEST_CONFIG, PAYMENT_CONFIG, create_policy
 from tests.example.models import Event, Payment
 
 
@@ -18,12 +18,7 @@ class CheckArchivePoliciesTest(TestCase):
 
     def test_warns_about_the_active_policies_that_cannot_follow_their_models(self):
         create_policy(config={**API_REQUEST_CONFIG, 'ordering': ['-gone_at']})
-        create_policy(Payment, active=False, config={
-            'rows_per_file': 1,
-            'filter': {'fields': ['gone_on'], 'keep_for': 1, 'unit': 'days'},
-            'ordering': ['-paid_on'],
-            'schema': {'id': 'Int64', 'paid_on': 'Date'},
-        })
+        create_policy(Payment, active=False, config={**PAYMENT_CONFIG, 'ordering': ['-gone_on']})
 
         warnings = checks.run_checks(tags=[checks.Tags.database], databases=['default'])
 
@@ -63,12 +58,7 @@ class CheckArchivePoliciesTest(TestCase):
         self.assertEqual((auth, [warning.id for warning in example]), ([], ['parquet_archive.W001']))
 
     def test_field_outside_the_saved_columns_points_to_the_column_spec(self):
-        create_policy(Payment, config={
-            'rows_per_file': 1,
-            'filter': {'fields': ['paid_on'], 'keep_for': 1, 'unit': 'days'},
-            'ordering': ['-paid_on'],
-            'schema': {'id': 'Int64', 'paid_on': 'Date'},
-        })
+        create_policy(Payment, config={**PAYMENT_CONFIG, 'schema': {'id': 'Int64', 'paid_on': 'Date'}})
 
         warnings = check_archive_policies(databases=['default'])
 

@@ -33,6 +33,8 @@ class PolarsTypeForFieldTest(SimpleTestCase):
             'amount': 'Decimal(14,2)',
             'success': 'Boolean',
             'reference_date': 'Date',
+            'headers': 'Json',
+            'duration': 'Duration',
             'customer': 'Int64',
             'retry_of': 'String',
         }
@@ -104,8 +106,7 @@ class SchemaTest(SimpleTestCase):
             'b1c2.parquet', '20260101T000000_x.parquet', 'a9f8.parquet', '20260926T120000_y.parquet',
         ]
 
-        # NOTE: A generator, as it is called when reading the parquet files
-        self.assertEqual(sort_newest_first(file for file in files), [
+        self.assertEqual(sort_newest_first(iter(files)), [
             '20260926T120000_y.parquet', '20260101T000000_x.parquet', 'a9f8.parquet', 'b1c2.parquet',
         ])
 
@@ -205,8 +206,7 @@ class WidensTest(SimpleTestCase):
 
 class RelationsBlockingDeleteTest(SimpleTestCase):
 
-    def test_model_without_blocking_relations(self):
-        # NOTE: retry_of is SET_NULL and does not block the delete
+    def test_set_null_does_not_block_the_delete(self):
         self.assertEqual(relations_blocking_delete(ApiRequest), [])
 
     def test_fk_with_protect(self):

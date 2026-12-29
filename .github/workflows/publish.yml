@@ -1,9 +1,6 @@
 name: publish
 
-# Publishes to PyPI on every published GitHub release, with trusted publishing
-# (OIDC): no token is stored in the repository. The workflow and the "pypi"
-# environment must be registered as a trusted publisher in the PyPI project. Then
-# attaches the built distributions to the release.
+# This workflow and the "pypi" environment must be a trusted publisher of the PyPI project
 on:
   release:
     types: [published]
@@ -20,8 +17,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
 
-      # NOTE: A version number can never be uploaded to PyPI twice, so a tag that does not match
-      # the package version fails before anything is published
+      # PyPI never takes the same version twice, so a wrong tag must fail before publishing
       - name: Check the tag matches the package version
         run: |
           version="$(uv version --short)"

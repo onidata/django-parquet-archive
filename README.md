@@ -62,11 +62,10 @@ CELERY_BEAT_SCHEDULE = {
 
 Then run `python manage.py migrate parquet_archive`.
 
-The run logs (logger `parquet_archive.archive`, level INFO) when each table
-starts and finishes and, at most every 5 minutes, the rows and files so far.
-The admin shows when the last run of each table started and when the last run
-that finished without error ended: a start newer than the end means that the
-last run failed or is still going.
+The run logs its progress in the logger `parquet_archive.archive`, at level
+`INFO`. The admin shows when the last run of each table started and when the
+last one without error ended: a start newer than the end means that the last
+run failed or is still going.
 
 ## Archived tables
 
@@ -77,28 +76,21 @@ model:
 - **Date fields**: a row is archived when any of them is older than the
   configured age. Includes fields of direct FKs (e.g. `order__cancelled_at`).
 - **Keep for**: age in days, months or years.
-- **Ordering**: the order of the rows in the files, and the field is always
-  saved. Ordering by a date field of the model itself that is not null (e.g.
-  `-requested_at`) makes it the **index field**: each file covers a short
-  stretch of it, and the admin reads only the files of each page (see
-  *Browsing in the admin*). In a policy created by a migration, include the
-  field in the `schema`.
-- **Saved columns**: the parquet columns. The primary key is always saved.
-  JSON is written as text and `DurationField` as a duration. Fields with
-  `from_db_value` (encrypted fields, custom value objects...) are not offered:
-  the value read from the database is a Python object, and an encrypted
-  value would be archived decrypted.
+- **Ordering**: the order of the rows in the files. A date field of the model
+  itself that is not null (e.g. `-requested_at`) becomes the **index field**:
+  the admin reads only the files of each page (see *Browsing in the admin*).
+- **Saved columns**: the parquet columns. The primary key and the ordering
+  field are always saved. Fields with `from_db_value` (encrypted fields, custom
+  value objects...) are not offered: an encrypted value would be archived
+  decrypted.
 
 Only superusers create, change, delete or run policies, because they define
-which rows are deleted from the database. Other users with the view
-permission see the saved policy. Every change made in the admin is recorded
-in the admin's own history, with the user and what changed in the
-configuration.
+which rows are deleted from the database. The history of the admin records what
+each save changed.
 
-The form rejects models that other models reference with `CASCADE`,
-`PROTECT` or `RESTRICT`, or that have a `ManyToMany`: deleting the rows after
-archiving them would delete data that is not archived, or would fail after
-the parquet files were written.
+The form rejects models that other models reference with `CASCADE`, `PROTECT`
+or `RESTRICT`, or that have a `ManyToMany`: deleting the archived rows would
+delete related rows that are not archived, or would fail.
 
 To create the initial policies with a migration in the project:
 
@@ -120,115 +112,35 @@ class Migration(migrations.Migration):
     operations = [migrations.RunPython(create_policies, migrations.RunPython.noop)]
 ```
 
-The `schema` types are `String`, `Int64`, `Float64`, `Boolean`, `Date`,
-`Datetime`, `Duration`, `Json` and `Decimal(precision,scale)`. The keys of
-`schema` are the saved columns; each column is archived with the type of its
-current field, and the saved types are the ones of the last save (the admin
-saves the type it shows for each field in the form).
+The keys of `schema` are the saved columns, including the primary key and the
+ordering field. The types are `String`, `Int64`, `Float64`, `Boolean`, `Date`,
+`Datetime`, `Duration`, `Json` (written as text) and
+`Decimal(precision,scale)`.
 
 Each file has up to `rows_per_file` rows, which are deleted from the database
-by their primary keys right after the file is written. A file is closed earlier
-when the long texts of its rows (`TextField` and `JSONField` columns) pass 64
-MiB (`FILE_TEXT_LIMIT`), but never with a single row, since writing a frame of
-one row takes much more memory in polars. Those columns are read when the
-file is written, so a row that was deleted or left the filter while the run
-was going is skipped and not archived, and one that was changed is written
-with the new values of those columns. If a run fails halfway, the next one
-picks up what is left without duplicating the archive, and nothing that
-started to match the filter during the run is deleted without
-being in a file.
+by their primary keys right after it is written. A file is closed earlier when
+the texts of its rows (`TextField` and `JSONField`) pass 64 MiB. If a run fails
+halfway, the next one picks up what is left without duplicating the archive. The
+exception is a process killed between writing a file and deleting its rows: they
+are archived again. Do not call `archive_tables` inside a transaction, which
+could bring back rows that are already in a file.
 
-Files are stored as `<lowercase model name>/<UTC timestamp>_<uuid>.parquet`,
-and each one is registered in the index of the archive files right after it
-is written.
+Those texts are read when the file is written: a row that was deleted or left the
+filter during the run is not archived, and one that was changed is archived with
+its new texts.
 
-Each file is read with its own column types, and the files of a page are
-joined into a type that fits all of them (for example, the decimal with more
-digits, or text), so the files written before a field changed type are still
-read. A date column of a field that is now a `DateTimeField` becomes the start
-of its day, and a datetime column of a field that is now a `DateField` becomes
-its day, both in the project time zone. The admin lists the columns of the
-newest file (by the timestamp in the file name): columns added to the policy
-later show up, and are empty in older files.
-
-## Changes in the model
-
-A policy never changes by itself. A field whose type widens (a
-`DecimalField` with no fewer integer digits nor decimal places, a
-`DateField` that becomes a `DateTimeField`, an integer field that becomes
-text) is archived with its new type when the archive runs, without changing
-the policy: the type of each file is in the file itself, and the task logs at
-`INFO` the columns whose type differs from the saved one (the line only shows
-up when the project's `LOGGING` sends the `INFO` of `parquet_archive` to a
-handler). Before writing each file, the archive checks that no value
-changes in the file type (e.g. a decimal with more places than the field, or
-a datetime in a `DateField`), which happens when the database columns do not
-match the model: a migration not applied yet, or reverted, a column changed by
-hand. That table is not archived, with an error that names the columns and
-leaves the values out of the log, and the next run archives it once the
-database and the model match.
-
-When the saved policy no longer matches its model, that table is not
-archived, with an error in the log, and the other tables are still archived:
-
-- a field of the model that is neither a saved column nor excluded in
-  `PARQUET_ARCHIVE_COLUMNS` (e.g. added after the policy was saved): its
-  values would be deleted without being archived;
-- in databases other than PostgreSQL, a saved column whose field narrowed its
-  type (e.g. a decimal with fewer places, a `DateTimeField` that becomes a
-  `DateField`) or whose type goes into or out of `Json`: the database may
-  still have values of the saved type (e.g. a code rollback), and some
-  backends change them when reading, before the check above sees them. In
-  PostgreSQL only that check stops the table;
-- a column of the table that no field of the model maps to (e.g. the code that
-  removes a field deployed before its migration, or a column created outside
-  Django): its values would be deleted without being archived, unless it is in
-  `ignore_db_columns`;
-- a field of the filter or of the ordering no longer in the model: declare
-  `filter` or `ordering` in the code, or save the policy, where the admin asks
-  for another one;
-- a field whose type the archive does not support;
-- a relation from another model added with `CASCADE`, `PROTECT` or `RESTRICT`,
-  or a `ManyToMany`, which the form also rejects: deleting the archived rows
-  would delete the related ones without archiving them, or fail.
-
-A saved column that left both the model and the table is skipped, with a line
-in the log, and the other columns are archived. A renamed field is a saved
-column that left and a new field, so it stops the policy until the new name is
-decided. The policy of a model removed from the project is skipped without an
-error: in the admin it keeps its configuration and can be deactivated.
-
-Most of them are fixed in the code: declare the columns of the model in
-`PARQUET_ARCHIVE_COLUMNS` (see *Columns declared in the code*), and the deploy
-fixes the policy in every database. Saving the policy again in the admin
-updates the saved types and paths from the current fields but keeps the saved
-columns, so it does not decide a field added to the model; selecting the field
-there archives it in that database only. The admin history records who saved
-it and what changed in the configuration, e.g. `schema.total added:
-Decimal(14,2)` or `schema.amount: Decimal(14,2) -> Decimal(18,4)`: the time of
-the save, not the deploy since which the files have the type of a widened
-field.
-
-The archive task fails at the end with an `ArchiveError` that lists the tables
-that were not archived. A celery soft time limit is not the failure of one
-table: it stops the run right away. The database system check
-`parquet_archive.W001` warns about these policies, without stopping anything,
-in `migrate` (before the migrations), in the test runner and in
-`manage.py check --database default`.
+Files are stored as `<lowercase model name>/<UTC timestamp>_<uuid>.parquet`.
 
 ## Columns declared in the code
 
-`PARQUET_ARCHIVE_COLUMNS` declares the columns of each archived model in the
-project settings, so a field added, renamed or removed is decided once, in the
-code, for every database the project runs on. The policy saved in the
-database keeps the age (`keep_for` and `unit`), `rows_per_file`, `active` and
-what the entry does not declare.
+The columns can also be declared in the settings, so that a field added, renamed
+or removed is decided once for every database the project runs on:
 
 ```python
 PARQUET_ARCHIVE_COLUMNS = {
     # Every field of the model less the excluded ones: a new field is archived
     'core.apirequest': {'fields': '__all__', 'exclude': ['document']},
-    # A list: every field must be in fields or in exclude, so a new field fails the checks
+    # A list: a new field fails the checks until it is in fields or in exclude
     'core.webhook': {
         'fields': ['id', 'sent_at', 'status', 'customer'],
         'exclude': ['payload'],
@@ -242,109 +154,95 @@ PARQUET_ARCHIVE_COLUMNS = {
 }
 ```
 
-The key is `app_label.model` in lowercase, as in `ContentType`, or `'*'` for
-the policies of the models without an entry of their own (the two are not
-merged). Each entry takes:
+The key is `app_label.model` in lowercase, or `'*'` for the models without an
+entry of their own (the two are not merged). What an entry declares replaces the
+saved policy, and the rest (always the age, `rows_per_file` and `active`) stays
+as saved in the admin:
 
-- `fields`: `'__all__'` or a list of fields, by name or column name (e.g.
-  `customer` or `customer_id`), which replaces the saved columns of the
-  policy. With a list, every field of the model must be in `fields` or in
-  `exclude`, so a field added or renamed fails the checks before the deploy.
-  With `'__all__'` a field added to the model is archived with no decision.
-  Without `fields`, the saved columns of the policy are archived less the
-  excluded ones, and a field in neither stops the policy;
+- `fields`: `'__all__'` or a list of fields, by name or column name (`customer`
+  or `customer_id`);
 - `exclude`: fields left out of the files, whose values are deleted with the
-  rows. The primary key is always saved and cannot be excluded. Excluding the
-  date field of the ordering turns off the *Index of the archive files* of the
-  model, and the pages of its archive read every file;
-- `filter`: date fields, as in the form (e.g. `order__cancelled_at`), that
-  replace the saved ones. A path through a relation with many rows (e.g. a
-  reverse foreign key) is refused, here and in `ordering`: it would repeat the
-  archived rows;
-- `ordering`: replaces the saved ordering;
-- `ignore_db_columns`: columns of the table that no field of the model maps to
-  (e.g. created outside Django) and whose values may be deleted with the rows
-  without being archived. Without it a policy whose table has such a column
-  stops. Not taken by `'*'`.
+  rows. The primary key cannot be excluded, and without the date field of the
+  ordering the table has no index field;
+- `filter`: date fields, as in the form (e.g. `order__cancelled_at`);
+- `ordering`: as in the form. Neither it nor `filter` takes a path through a
+  relation with many rows, which would repeat the archived rows;
+- `ignore_db_columns`: columns of the table that are not in the model (e.g.
+  created outside Django) and may be deleted without being archived. Not taken
+  by `'*'`.
 
-The system checks of `PARQUET_ARCHIVE_COLUMNS` run in every command with
-checks (`makemigrations`, `migrate`, the test runner) and stop it with an
-error: a key that is not a model (`parquet_archive.E002`, also an installed
-app written with other capitals), an entry that does not match its model
-(`E003`), `ignore_db_columns` in `'*'` (`E004`) and an entry or key that is
-not in the format above (`E005`). A key whose app is not installed is only a
-warning (`W002`): settings shared by projects that install different apps may
-name models of some of them. When the checks are skipped
-(e.g. `call_command('migrate')` or a worker started before the migrate), the
-archive still stops a policy whose entry does not match its model or is not in
-the format, and one that would take `ignore_db_columns` from `'*'`.
+| Entry of the model | Columns archived | A field added to the model |
+|---|---|---|
+| none (and no `'*'`) | the saved columns | stops the policy until someone selects it in the admin of every database |
+| `exclude` only | the saved columns less `exclude` | the same, or until it is in `exclude` |
+| `fields` (a list) | `fields` | fails the checks before the deploy |
+| `fields: '__all__'` | every field less `exclude` | is archived with no decision, even a sensitive one |
 
-### Code or admin: who decides the columns
+The system checks stop `makemigrations`, `migrate` and the test runner when a
+key is not a model (`parquet_archive.E002`), an entry does not match its model
+(`E003`), `ignore_db_columns` is in `'*'` (`E004`) or the format is wrong
+(`E005`). A key of an app that is not installed is only a warning (`W002`), for
+settings shared by projects that install different apps. When the checks are
+skipped (e.g. `call_command('migrate')`), the archive still stops the policy whose
+entry is wrong.
 
-The columns of a model can be chosen in the admin (the saved columns of the
-policy) or declared in the code, and the entry of `PARQUET_ARCHIVE_COLUMNS` of
-the model decides which one wins. Each model can use a different mode:
+## Changes in the model
 
-| Entry of the model | Columns archived | The admin | A field added to the model |
-|---|---|---|---|
-| none (and no `'*'`) | the saved columns | chooses them | stops the policy until someone selects it, in every database |
-| `exclude` only | the saved columns less `exclude` | chooses them, but cannot select an excluded field | stops the policy until someone selects it or adds it to `exclude` |
-| `fields` (a list) | `fields` | the saved columns are ignored for this model | fails the checks before the deploy, until it is in `fields` or in `exclude` |
-| `fields: '__all__'` | every field less `exclude` | the saved columns are ignored for this model | is archived with no decision |
+A policy never changes by itself. A field whose type widens (a `DecimalField`
+with no fewer integer digits nor decimal places, a `DateField` that becomes a
+`DateTimeField`, an integer field that becomes text) is archived with its new
+type, and the task logs the columns whose type differs from the saved one.
 
-What the code declares replaces the saved configuration of that part only:
-`filter` and `ordering` follow the same rule as `fields`, and what the entry
-does not declare stays as saved in the admin. In every mode the admin keeps the
-age (`keep_for` and `unit`), `rows_per_file`, `active` and the history of who
-saved what.
+Any other change stops the archive of that table until the code or the policy is
+fixed:
 
-Notes on choosing:
+- a field of the model that is neither saved nor excluded, e.g. added after the
+  policy was saved;
+- a column of the table that is not in the model, e.g. the code that removes a
+  field deployed before its migration, unless it is in `ignore_db_columns`;
+- a field of the filter or of the ordering no longer in the model, or a field of
+  the filter that is no longer a date;
+- a field whose type the archive does not support;
+- a relation from another model with `CASCADE`, `PROTECT` or `RESTRICT`, or a
+  `ManyToMany`;
+- in databases other than PostgreSQL, a saved column whose field narrowed its
+  type (e.g. a decimal with fewer places), since some backends cut the values
+  when reading them;
+- a value that would change in the file type, e.g. a decimal with more places
+  than the field, because a migration was not applied or was reverted. The error
+  names the columns and not the values.
 
-- **The code overrides the policy.** With `fields` in the entry, selecting or
-  clearing a column of that model in the admin has no effect on what is
-  archived. Change the entry in the code instead, and the deploy applies it to
-  every database.
-- **The admin is per database.** A column selected there is selected in that
-  database only, so a model that is left to the admin needs the same step in
-  every database that uses it each time a field is added.
-- `'__all__'` archives a field added later without anyone deciding, including a
-  sensitive one. For a model that holds such data, declare `fields` as a list
-  (a new field fails the checks) or put the field in `exclude`.
-- When a saved policy is active but the archive will not run it (e.g. a field
-  of the model is not decided), saving it in the admin shows a warning with the
-  problems, since otherwise only the log of the task would tell.
+A renamed field is a saved column that left and a new field, so it also stops the
+policy. A saved column that left both the model and the table is skipped, with a
+line in the log, and so is the policy of a model removed from the project.
+
+Most of them are fixed by declaring the columns in `PARQUET_ARCHIVE_COLUMNS`.
+Saving the policy again in the admin updates its types but keeps its columns: a
+new field is only archived if someone selects it.
+
+The other tables are still archived, and the task fails at the end with an
+`ArchiveError` that lists the ones that were not (a celery soft time limit stops
+the whole run instead). The database check `parquet_archive.W001` warns about
+them in `migrate`, in the test runner and in `manage.py check --database
+default`.
 
 ## Index of the archive files
 
-The admin lists the archive from an index in the database (`ArchiveFile`):
+The admin lists the archive from an index in the database (`ArchiveFile`), with
 the rows of each file and the first and last value of the index field. The
-archive task registers every file it writes. Files written before the index
-existed, or by another process into the same folders, are registered by the
-indexing, which reads each one once.
+archive task registers the files it writes, and the task
+`parquet_archive.index_files` registers the ones written before the index existed
+or by another process, and removes the ones no longer in the storage.
 
-There is no manual step: the first time the archive of a table is listed in
-the admin, if the table was never indexed (e.g. right after the upgrade) or
-has files indexed by another field (its ordering changed), the admin queues
-the indexing task (`parquet_archive.index_files`, which needs a celery worker)
-and warns that the listing may be missing files for a few minutes. It is
-queued once; a request pending for more than an hour is queued again. The
-indexing can also run at any time:
+The admin queues that task by itself (a celery worker is needed) when it lists a
+table that was never indexed or whose ordering changed, with a warning that the
+listing may be missing files for a few minutes. It can also be run by the action
+*Index the archive files of the selected tables* of the policies, or scheduled.
 
-- in the admin, *Parquet archive → Archive policies*, action *Index the
-  archive files of the selected tables* (superusers only);
-- or the celery task `parquet_archive.index_files`, which also takes
-  `model_names` and can be scheduled to pick up files changed in the storage
-  by other processes.
-
-The indexing also removes the files that are no longer in the storage. A file
-that cannot be read is skipped with an error in the log. Files without the
+A file that cannot be read is skipped with an error in the log. Files without the
 index field (written before it was saved) are left out of the listing, with a
-warning.
-
-A file removed from the storage outside the library is still in the index
-until the next indexing: the admin pages that read it show an error message
-instead of the rows, and the detail of its rows goes back to the list with
-the message.
+warning. A file removed from the storage stays in the index until the next
+indexing, and the pages that read it show an error message.
 
 ## Browsing in the admin
 
@@ -362,35 +260,34 @@ pagination, column sorting, field filters (FKs included) and search. The
 link of each row opens a read-only detail page.
 
 Disabled in the archive: actions, custom filters (`SimpleListFilter`),
-facets and `date_hierarchy`. Filters and search fields that do not exist in
-the parquet files are ignored with a warning on the page.
+facets, `date_hierarchy`, `list_editable` and the `paginator` of the
+`ModelAdmin`. Filters and search fields that do not exist in the parquet files
+are ignored with a warning on the page. Text is sorted by the code of its
+characters, which may differ from the collation of the database.
 
-Text in a field that is now a number or a boolean (written before the field
-changed type) is converted to it, so filters and ordering compare numbers; the
-primary key is the exception, and stays text when some file has it as text. A
-value that the model field does not convert (e.g. `abc` in a field that is now
-an integer) is shown as it is in the file, or left empty in the list when the
-field cannot show it (e.g. text in a `BooleanField`, or in a foreign key). The
-detail of the row shows these values as they are in the file, and also the
-columns of fields removed from the model, as text.
+**The archive does not go through `get_queryset` nor `get_search_results`.** An
+admin that limits there the rows of each user shows every archived row to whoever
+can view the model, and a `list_display` method that reads an annotation needs a
+default (e.g. `getattr(obj, 'total', None)`). The detail page follows
+`has_view_permission(request, obj)` and the `exclude` of the admin.
+
+Files written before a field changed type are still read, with the values
+converted to the current type (dates and datetimes in the project time zone). A
+value that does not convert (e.g. `abc` in a field that is now an integer) is
+shown as it is in the file, or left empty in the list when the field cannot show
+it. The detail shows these values, and also the columns of fields removed from
+the model. The list has the columns of the newest file: the ones added to the
+policy later are empty in older files.
 
 In tables with an index field, each page reads only the files it needs:
 
-- the filter of the index field becomes a dedicated filter, with the months
-  and, for the month shown, the days that the archive files cover (the
-  shortcuts of the default date filter count from today, and the archive only
-  has old rows). In tables with few rows per day a file covers several days,
-  and days without rows may show up;
-- without other filters, search or ordering by another column, the count
-  comes from the index and each page reads only its files, in any period.
-  Without an `ordering` in the `ModelAdmin` or in the model, the archive is
-  listed by the index field, newest first;
-- with a search, other filters or ordering by another column, the page reads
-  the files of the period. When they are more than `PARQUET_ARCHIVE_MAX_FILES`,
-  it shows the rows of the most recent ones, with a link to continue before
-  them;
-- the link of each row carries its date (`?at=...`), and the detail page reads
-  only the files whose range has it.
+- the filter of the index field lists the months, and the days of the month
+  shown, that the files cover;
+- without other filters, search or ordering by another column, the count comes
+  from the index and each page reads only its files, in any period;
+- otherwise the page reads the files of the period. When they are more than
+  `PARQUET_ARCHIVE_MAX_FILES`, it shows the rows of the most recent ones, with a
+  link to continue before them.
 
 Tables without an index field read every file on every page.
 
@@ -408,15 +305,10 @@ uv run pytest
 uv run --with 'django~=5.2.0' pytest
 ```
 
-CI runs the suite on every supported combination of Python and Django, and a
-Django deprecation caused by the library code fails the suite.
-
 ### Releasing
 
 Bump `version` in `pyproject.toml` and publish a GitHub release with the
-`v<version>` tag. The `publish` workflow checks that the tag matches the
-version, builds and publishes to PyPI with trusted publishing, with no token
-stored in the repository, and attaches the distributions to the release.
+`v<version>` tag: the `publish` workflow sends it to PyPI.
 
 ## License
 

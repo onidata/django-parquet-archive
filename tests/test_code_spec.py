@@ -44,7 +44,7 @@ class CodeSpecTest(ArchiveStorageMixin, TestCase):
     def _add_column(self, table, column):
         with connection.cursor() as cursor:
             if connection.vendor == 'postgresql':
-                # NOTE: PostgreSQL refuses ALTER TABLE with the deferred foreign key checks of the rows of the test
+                # PostgreSQL refuses ALTER TABLE with the deferred foreign key checks of the rows of the test
                 cursor.execute('SET CONSTRAINTS ALL IMMEDIATE')
             cursor.execute(f'ALTER TABLE {table} ADD COLUMN {column} varchar(20)')
 
@@ -262,7 +262,11 @@ class CodeSpecTest(ArchiveStorageMixin, TestCase):
             archive_tables()
 
         self.assertTrue(ApiRequest.objects.exists())
-        self.assertIn('legacy_note', '\n'.join(logs.output))
+        self.assertIn(
+            'its table has columns that are not in the model (legacy_note), whose values would be deleted without '
+            'being archived',
+            '\n'.join(logs.output)
+        )
 
     def test_ignored_column_not_in_the_model_is_archived_without_it(self):
         self._add_column('example_apirequest', 'legacy_note')
@@ -276,15 +280,6 @@ class CodeSpecTest(ArchiveStorageMixin, TestCase):
             archive_tables()
 
         self.assertFalse(ApiRequest.objects.exists())
-
-    def test_column_not_in_the_model_is_a_problem_of_the_policy(self):
-        self._add_column('example_apirequest', 'legacy_note')
-
-        with self.settings(PARQUET_ARCHIVE_COLUMNS=ALL):
-            self.assertEqual(self.policy.model_problems(), [
-                'its table has columns that are not in the model (legacy_note), whose values would be deleted without '
-                'being archived'
-            ])
 
     def test_table_of_another_schema(self):
         table = 'public"."example_apirequest' if connection.vendor == 'postgresql' else 'main"."example_apirequest'

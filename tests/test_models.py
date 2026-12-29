@@ -63,7 +63,6 @@ class ArchivePolicyTest(TestCase):
         self.assertEqual((types['customer__gone'], types['external_code']), ('Float64', 'String'))
 
     def test_get_archive_info_keeps_columns_in_model_order(self):
-        # NOTE: Postgres jsonb does not keep the key order and it defines the parquet columns
         shuffled_schema = dict(reversed(API_REQUEST_CONFIG['schema'].items()))
         policy = create_policy(config={**API_REQUEST_CONFIG, 'schema': shuffled_schema})
 
@@ -100,7 +99,6 @@ class ArchivePolicyTest(TestCase):
         policy = create_policy()
         policy.config['filter']['fields'] = []
 
-        # NOTE: An empty Q() would select (and delete) the whole table
         with self.assertRaises(ValueError):
             policy.get_filter()
 

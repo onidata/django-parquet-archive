@@ -35,7 +35,7 @@ TEMPLATES = [{
 
 DATABASES = {'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}}
 
-# NOTE: Different from the library default_auto_field, to make sure the migrations do not depend on it
+# Not the one of the library, whose migrations must not depend on it
 DEFAULT_AUTO_FIELD = 'django.db.models.AutoField'
 
 USE_TZ = True
@@ -47,7 +47,6 @@ STORAGES = {
     'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'},
 }
 
-# NOTE: The archive policies of the tests leave these fields out on purpose, which only the code can tell
 PARQUET_ARCHIVE_COLUMNS = {
     'example.apirequest': {
         'fields': [

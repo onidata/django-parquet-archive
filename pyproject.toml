@@ -63,7 +63,7 @@ DJANGO_SETTINGS_MODULE = "tests.settings"
 pythonpath = [".", "src"]
 python_files = ["test_*.py"]
 addopts = "-p no:cacheprovider"
-# NOTE: Django deprecations caused by the library code break the suite, so the CI of each version reports them
+# Django deprecations caused by the library code fail the suite
 filterwarnings = [
     "error::DeprecationWarning:parquet_archive",
     "error::PendingDeprecationWarning:parquet_archive",

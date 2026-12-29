@@ -32,8 +32,7 @@ READ_BATCH_SIZE = 512
 
 PROGRESS_LOG_INTERVAL = timedelta(minutes=5)
 
-# NOTE: Bytes of long text (TextField and JSONField) in the rows of a file: past it the file is closed before
-# rows_per_file, since writing the file takes a few times the size of its texts
+# Bytes of TextField and JSONField in a file, which takes a few times its texts in memory to be written
 FILE_TEXT_LIMIT = 64 * 1024 * 1024
 
 TEXT_BYTES = 'archive_text_bytes'
@@ -42,8 +41,8 @@ TEXT_PREFIX = 'parquet_archive_text_'
 
 UNCHANGED_TYPES = (pl.String, pl.Boolean, pl.Int64)
 
-# NOTE: Without PanicException (it derives from BaseException): polars turns a signal received while it converts the
-# values into a panic, so catching it would also catch SoftTimeLimitExceeded and KeyboardInterrupt
+# NOTE: Without PanicException: polars turns a signal received while it converts the values into a panic, so catching it
+# would also catch SoftTimeLimitExceeded and KeyboardInterrupt
 POLARS_ERRORS = (TypeError, PolarsError)
 
 DIVERGENCE_CAUSE = (
@@ -65,23 +64,17 @@ def _policies(model_names=None):
 
 
 def _for_each_policy(policies, run, failure):
-    """
-    Runs each policy, logging and skipping the ones that fail, so one policy
-    does not stop the others, and raises ArchiveError with them at the end.
-    """
+    """Runs each policy, logging the ones that fail, and raises ArchiveError with them at the end."""
     errors = {}
     for policy in policies:
         try:
             run(policy)
         except SoftTimeLimitExceeded:
-            # NOTE: The task must stop now: going on with the next tables, the hard time limit could kill the worker
-            # between writing a file and deleting its rows
+            # NOTE: Going on, the hard time limit could kill the worker between writing a file and deleting its rows
             raise
-        # NOTE: Any error of a policy (model changed, storage, database...) is logged with its traceback
         except Exception as error:
             logger.exception(failure, policy)
-            # NOTE: The error is kept until the end of the run, and its frames would keep the rows of the policy in
-            # memory (e.g. the batch of a file that could not be written)
+            # NOTE: The error is kept until the end, and its frames would keep the rows of the policy in memory
             traceback.clear_frames(error.__traceback__)
             errors[str(policy)] = error
             # NOTE: A connection dropped by the server would fail every next policy
@@ -93,7 +86,7 @@ def _for_each_policy(policies, run, failure):
 
 
 def _instant(value):
-    """A date as its midnight and a datetime with time zone in UTC, without it (see ArchiveQuery)."""
+    """Midnight of a date, and a datetime with time zone in UTC, without it."""
     if type(value) is date:
         return datetime.combine(value, time.min)
     if isinstance(value, datetime) and timezone.is_aware(value):
@@ -111,7 +104,7 @@ def _is_nan(value):
 
 
 def _same_value(value, written):
-    """Whether polars kept the value, comparing numbers by value (1.10 is 1.1) and datetimes by instant."""
+    """Compares numbers by value (1.10 is 1.1) and datetimes by instant."""
     if isinstance(value, datetime) or isinstance(written, datetime):
         return _instant(value) == _instant(written)
     if _is_nan(value) or _is_nan(written):
@@ -120,16 +113,11 @@ def _same_value(value, written):
 
 
 def _changed_columns(data_frame, columns):
-    """
-    Columns whose values polars changed when building the file, e.g. a decimal
-    with more places than the scale of the type (cut) or a datetime in a date
-    column (without the time), as 'column (type of the value written as type
-    of the column)'. Each column is read back to Python objects one at a time.
-    """
+    """Columns whose values polars changed, e.g. a decimal cut by the scale of the type, with both types."""
     changed = []
     for name, values in columns.items():
         series = data_frame[name]
-        # NOTE: polars refuses a value of another type in these columns, so it never changes one
+        # polars refuses a value of another type in these columns instead of changing it
         if series.dtype in UNCHANGED_TYPES:
             continue
         for value, written in zip(values, series.to_list()):
@@ -148,12 +136,8 @@ def _refuses(name, values, dtype):
 
 
 def _data_frame(columns, schema):
-    """
-    DataFrame of the columns with the archive types. When polars refuses a
-    value (e.g. text in an Int64 column), the columns are built again one at
-    a time to name the ones it refuses. A decimal NaN or infinity is refused
-    before, because polars panics on it.
-    """
+    """DataFrame of the columns with the archive types, or an ArchiveError with the columns that polars refuses."""
+    # NOTE: polars panics on a decimal NaN or infinity
     non_finite = [
         name for name, values in columns.items()
         if isinstance(schema[name], pl.Decimal)
@@ -168,8 +152,7 @@ def _data_frame(columns, schema):
         return pl.DataFrame(columns, schema=schema)
     except POLARS_ERRORS as error:
         cause = type(error).__name__
-    # NOTE: Raised outside the except, because the message of polars has the value, which would go to the logs as the
-    # context of this error
+    # NOTE: Raised outside the except: the message of polars has the value, which would go to the logs as the context
     refused = [f'{name} ({schema[name]})' for name, values in columns.items() if _refuses(name, values, schema[name])]
     raise ArchiveError(
         f'Polars could not write the values of {", ".join(refused)} ({cause}), and their rows were not archived. '
@@ -178,7 +161,6 @@ def _data_frame(columns, schema):
 
 
 def _unchanged_data_frame(columns, schema):
-    """DataFrame of the columns, refused when polars changed a value (see _changed_columns)."""
     data_frame = _data_frame(columns, schema)
     changed = _changed_columns(data_frame, columns)
     if changed:
@@ -191,8 +173,7 @@ def _unchanged_data_frame(columns, schema):
 
 
 def _write_parquet(storage, folder, data_frame, statistics):
-    # NOTE: The file from storage.open('wb') does not follow the write interface polars expects
-    # in every storage, while save() is implemented by all of them (on S3 the upload is streamed)
+    # NOTE: polars does not write to the file of storage.open('wb') in every storage, and save() works in all of them
     with tempfile.TemporaryFile() as temporary_file:
         data_frame.write_parquet(temporary_file, statistics=statistics)
         temporary_file.seek(0)
@@ -212,12 +193,6 @@ def _discard(storage, path):
         logger.exception('The file %s could not be removed, and its rows are still in the table.', path)
 
 
-def _to_parquet_value(value):
-    if isinstance(value, UUID):
-        return str(value)
-    return value
-
-
 class ByteLength(Func):
     """Size in bytes of a text, which the database reads without decompressing it (LENGTH would)."""
 
@@ -230,7 +205,7 @@ class ByteLength(Func):
 
 
 def _long_columns(info):
-    """Saved columns of types without a size limit (text and JSON), the ones that make a row large."""
+    """Saved text and JSON columns, the ones without a size limit."""
     model = info['model']
     return [
         column for column in info['schema']
@@ -245,9 +220,8 @@ def _text_bytes(info, long_columns):
 
 
 def _values(info, rows, column_names, **expressions):
-    """values() of the rows with the pk, the columns (JSON under TEXT_PREFIX) and the expressions."""
-    # NOTE: JSON is archived as the text of the database: decoding and encoding it again changes numbers (1.00,
-    # 0.1234567890123456789) and the text of a column that is not JSON yet (e.g. the code deployed before the migrate)
+    # NOTE: JSON is read as the text of the database: decoding and encoding it again changes numbers (1.00,
+    # 0.1234567890123456789) and the text of a column that is not JSON yet (the code deployed before the migrate)
     texts = {
         f'{TEXT_PREFIX}{column}': Cast(column, TextField())
         for column in column_names if column in info['json_columns']
@@ -257,16 +231,15 @@ def _values(info, rows, column_names, **expressions):
 
 
 def _file_value(info, row, column):
-    return _to_parquet_value(row[f'{TEXT_PREFIX}{column}' if column in info['json_columns'] else column])
+    value = row[f'{TEXT_PREFIX}{column}' if column in info['json_columns'] else column]
+    return str(value) if isinstance(value, UUID) else value
 
 
 def _read_long_columns(info, columns, pks):
     """
-    Adds the long columns to the columns the cursor brought, reading them by
-    the pks of the file so that long texts next to each other in the table do
-    not all come at once in a chunk of the cursor. The rows that are no longer
-    in the table or in the filter are left out. Returns the columns in the
-    order of the schema and the pks of the rows that are left.
+    Adds the long columns to the ones of the cursor and leaves out the rows
+    that are no longer in the table or in the filter. Read by the pks of the
+    file, the long texts do not come all at once in a chunk of the cursor.
     """
     long_columns = _long_columns(info)
     if not long_columns:
@@ -293,20 +266,17 @@ def _read_long_columns(info, columns, pks):
 def _write_and_delete(storage, folder, info, columns, pks, text_bytes):
     columns, pks = _read_long_columns(info, columns, pks)
     if not pks:
-        # NOTE: Every row of the file left the table (or the filter) after the cursor read it
         return 0
     data_frame = _unchanged_data_frame(columns, info['schema'])
-    # NOTE: The dates of the file and not of the rows, like index_files: a column that is still a date is written as a
-    # datetime at midnight UTC
+    # NOTE: The dates of the file and not of the rows: a column that is still a date in the database is written as
+    # midnight UTC
     dates = data_frame[info['index_field']] if info['index_field'] else pl.Series([])
     min_date, max_date = _stats_value(dates.min()), _stats_value(dates.max())
-    # NOTE: Writing takes a few times the size of the frame, so the values that are now in it are dropped first
+    # The values are now in the frame, and writing it takes a few times its size
     del columns
-    # NOTE: Statistics add about a quarter to the memory of writing a file of long texts, and with one row group per
-    # file (the files are picked by ArchiveFile) there is nothing for them to skip
+    # Statistics add about a quarter to the memory of writing long texts, and the files are picked by ArchiveFile
     name = _write_parquet(storage, folder, data_frame, text_bytes < FILE_TEXT_LIMIT)
-    # NOTE: By the pks and not by the filter, so nothing that started to match the filter during the run is deleted
-    # without being in a file. The database is the one delete() uses, also when the manager has its own
+    # NOTE: By the pks and not by the filter, which a row that is in no file may have started to match during the run
     rows = info['model'].objects.filter(pk__in=pks)
     rows = rows.using(rows._db or router.db_for_write(info['model']))
     try:
@@ -332,13 +302,8 @@ def _write_and_delete(storage, folder, info, columns, pks, text_bytes):
 
 def archive_tables(model_names=None):
     """
-    Writes the rows selected by each active policy to parquet files and
-    deletes the rows of each file from the table right after writing it.
-    Each file has up to rows_per_file rows (fewer when their long texts pass
-    FILE_TEXT_LIMIT bytes), goes into the model folder in the storage
-    and is registered in ArchiveFile. A policy that no longer
-    matches its model (ArchivePolicy.model_problems), or that fails, is
-    logged and skipped, and ArchiveError lists them at the end.
+    Writes the rows of each active policy to parquet files, deleting the rows
+    of each file right after writing it.
     """
     storage = get_storage()
     _for_each_policy(
@@ -350,7 +315,7 @@ def archive_tables(model_names=None):
 
 def _archive_policy(storage, policy):
     if policy.content_type.model_class() is None:
-        # NOTE: Not an error: the data of a removed model is gone with its table, and the run of every day would fail
+        # Not an error: the table is gone with the model, and the run of every day would fail
         logger.info('Archive policy %s was skipped: its model is no longer in the project.', policy)
         return
 
@@ -378,8 +343,6 @@ def _archive_policy(storage, policy):
         if column not in saved_types or type_name != compact_type(saved_types[column])
     ]
     if changed_types:
-        # NOTE: The policy keeps the types of its last save and each file the ones it was written with, so this tells
-        # when the archive started to write the types of a deploy
         logger.info(
             'Archive policy %s writes columns with types other than the saved ones: %s.',
             policy,
@@ -391,9 +354,8 @@ def _archive_policy(storage, policy):
     folder = model_folder(model)
     pk = model._meta.pk.attname
     long_columns = _long_columns(info)
-    # NOTE: The long columns are read when each file is written, the rest comes from the cursor (what the rows were
-    # when it started, like the pks), so what deleting the previous files changes in the rows (e.g. a foreign key to
-    # the table itself set to null) is not written
+    # NOTE: Only the long columns are read when each file is written: the delete of the previous files may have changed
+    # the others (e.g. a foreign key to the table itself set to null)
     short_columns = [column for column in info['schema'] if column not in long_columns]
 
     rows = model.objects.filter(
@@ -408,14 +370,13 @@ def _archive_policy(storage, policy):
         pks.append(row[pk])
         text_bytes += row[TEXT_BYTES]
 
-        # NOTE: The text limit does not close a file of a single row: for a frame of one row polars takes about 20
-        # times the size of a long text to write it, against about 5 times with more rows
+        # NOTE: The text limit does not close a file of one row: polars takes about 20 times the size of a long text to
+        # write it, and about 5 times with more rows
         if len(pks) == info['rows_per_file'] or (text_bytes >= FILE_TEXT_LIMIT and len(pks) > 1):
             progress.add(_write_and_delete(storage, folder, info, columns, pks, text_bytes))
             columns, pks, text_bytes = {column: [] for column in short_columns}, [], 0
 
     if pks:
-        # NOTE: The loop ended without writing the last rows
         progress.add(_write_and_delete(storage, folder, info, columns, pks, text_bytes))
 
     finished_at = timezone.now()
@@ -450,11 +411,8 @@ class _Progress:
 
 def index_files(model_names=None):
     """
-    Registers in ArchiveFile the archive files that are not there yet (e.g.
-    written before the index existed) and removes those that are no longer in
-    the storage. Files indexed by another field (e.g. before the ordering
-    changed) are read again. A policy that fails is logged and skipped, and
-    ArchiveError lists them at the end.
+    Registers the files missing in ArchiveFile or indexed by another field,
+    and removes the ones no longer in the storage.
     """
     _for_each_policy(_policies(model_names), _index_policy_files, 'The archive files of %s could not be indexed.')
 
@@ -467,8 +425,7 @@ def _index_policy_files(policy):
 
     index_field = policy.get_index_field()
     files = ArchiveFile.objects.filter(content_type=policy.content_type)
-    # NOTE: The index is read before listing the storage, so a file that the archive registers in between is not
-    # taken for removed
+    # NOTE: Read before listing the storage, otherwise a file registered in between would be taken for removed
     indexed = dict(files.values_list('path', 'field'))
     folder = ArchiveFolder(model)
     paths = folder.paths()
@@ -495,12 +452,12 @@ def _index_policy_files(policy):
 
 
 def _read_archive_files(folder, content_type, index_field, paths):
-    """ArchiveFile of each path with its rows and range, skipping (with a log) the files that cannot be read."""
+    """ArchiveFile of each path, skipping (with a log) the files that cannot be read."""
     try:
         return _read_file_stats(folder, content_type, index_field, paths)
     except READ_ERRORS:
         if len(paths) > 1:
-            # NOTE: One bad file fails the whole batch, so the files are read one by one to skip only that one
+            # One bad file fails the whole batch, so they are read one by one to skip only that one
             return [
                 archive_file
                 for path in paths
@@ -515,8 +472,6 @@ def _read_file_stats(folder, content_type, index_field, paths):
     path_of = dict(zip(sources, paths))
     frame = folder.read(sources)
     aggregations = [pl.len().alias('rows')]
-    # NOTE: The batch has the columns of its newest file, and older files without the index field get no range (the
-    # admin warns that they are not listed)
     if index_field and index_field in frame.collect_schema():
         aggregations += [pl.col(index_field).min().alias('min_date'), pl.col(index_field).max().alias('max_date')]
 

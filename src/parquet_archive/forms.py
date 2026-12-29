@@ -16,7 +16,7 @@ CONFIGURATION_FIELDS = ('date_fields', 'keep_for', 'unit', 'rows_per_file', 'ord
 
 
 class SearchableSelect(forms.Select):
-    """Select with the admin select2 search, the same as autocomplete_fields, over the options on the page."""
+    """Select with the search of autocomplete_fields, over the options on the page."""
 
     def build_attrs(self, base_attrs, extra_attrs=None):
         attrs = super().build_attrs(base_attrs, extra_attrs)
@@ -38,15 +38,7 @@ class SearchableSelect(forms.Select):
 
 
 class ArchivePolicyForm(forms.ModelForm):
-    """
-    Builds the archive config dict from admin fields.
-
-    The choices of date fields, ordering and saved columns come from the
-    chosen model (on creation the admin reloads the form with
-    ?content_type=<id> when the model changes) and the polars schema is derived
-    from the field types. The primary key and the ordering field are always
-    saved.
-    """
+    """Builds the config of the policy, with the choices of the model (admin.js reloads the form when it changes)."""
 
     content_type = forms.ModelChoiceField(
         queryset=ContentType.objects.order_by('app_label', 'model'),
@@ -96,7 +88,6 @@ class ArchivePolicyForm(forms.ModelForm):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         model = self._get_selected_model()
-        # NOTE: The config is not a field of the form, so the saved one is kept to record what saving changed in it
         self.saved_config = deepcopy(self.instance.config) if self.instance.pk else None
 
         if self.instance.pk:
@@ -114,8 +105,7 @@ class ArchivePolicyForm(forms.ModelForm):
         if model:
             self._build_choices(model)
         elif self.instance.pk:
-            # NOTE: The model was removed from the project: the configuration is kept and only active can change, so
-            # the history of the admin does not record the configuration fields as changed
+            # The model was removed from the project, and the history would record these fields as changed
             for field_name in CONFIGURATION_FIELDS:
                 del self.fields[field_name]
         else:
@@ -154,10 +144,9 @@ class ArchivePolicyForm(forms.ModelForm):
             ) % {'fields': ', '.join(unsupported)}
             self.fields['columns'].help_text = f"{self.fields['columns'].help_text} {unsupported_text}"
         if not self.instance.pk:
-            # NOTE: On a new policy every supported column comes selected
             self.initial.setdefault('columns', [value for value, _ in column_choices])
 
-        # NOTE: Paths already saved outside the choices (e.g. relations more than one level deep) stay available
+        # NOTE: A saved path outside the choices (e.g. more than one relation deep) stays available
         date_choices = {path: f'{path} ({description})' for path, description in date_field_paths(model)}
         for path in self.initial.get('date_fields') or []:
             date_choices.setdefault(path, path)
@@ -175,7 +164,7 @@ class ArchivePolicyForm(forms.ModelForm):
     def clean(self):
         cleaned_data = super().clean()
 
-        # NOTE: In the admin the content type is readonly when editing and is not in the form
+        # Readonly in the admin when editing, so it is not in the form
         content_type = cleaned_data.get('content_type') or getattr(self.instance, 'content_type', None)
         if content_type is None:
             return cleaned_data
@@ -195,8 +184,7 @@ class ArchivePolicyForm(forms.ModelForm):
                 % {'model': model._meta.label, 'relations': ', '.join(relations)}
             )
 
-        # NOTE: The saved paths stay in the choices (see _build_choices), so one whose field left the model is rejected
-        # here, otherwise saving the policy again would keep it
+        # NOTE: The choices have the saved paths, even the ones whose field left the model
         orderings = [
             item.removeprefix('-') for item in (cleaned_data.get('ordering') or '').split(',') if item not in ('', '?')
         ]
@@ -222,7 +210,7 @@ class ArchivePolicyForm(forms.ModelForm):
         return {column: type_name for column, type_name in types.items() if column in selected and type_name}
 
     def save(self, commit=True):
-        # NOTE: Without the schema (see clean) the model was removed from the project and the configuration is kept
+        # The model was removed from the project
         if 'schema' not in self.cleaned_data:
             return super().save(commit=commit)
 
@@ -239,12 +227,7 @@ class ArchivePolicyForm(forms.ModelForm):
         return super().save(commit=commit)
 
     def config_changes(self):
-        """
-        What saving changed in the config, one text per key (e.g.
-        'schema.amount: Decimal(14,2) -> Decimal(18,4)'), for the history of the
-        admin: a save may change the config with no field of the form changed
-        (e.g. the type of a column whose field changed type).
-        """
+        """What saving changed in the config, e.g. ['schema.amount: Decimal(14,2) -> Decimal(18,4)']."""
         before, after = _flat_config(self.saved_config or {}), _flat_config(self.instance.config)
         changes = []
         for key in dict.fromkeys([*after, *before]):
@@ -258,7 +241,7 @@ class ArchivePolicyForm(forms.ModelForm):
 
 
 def _flat_config(config):
-    """Keys of the config with its dicts flattened by a dot, e.g. {'filter.keep_for': 3, 'schema.id': 'Int64'}."""
+    """Config with its dicts flattened, e.g. {'filter.keep_for': 3, 'schema.id': 'Int64'}."""
     flat = {}
     for key, value in config.items():
         if isinstance(value, dict):
@@ -269,7 +252,6 @@ def _flat_config(config):
 
 
 def _same_config_value(key, before, after):
-    # NOTE: A policy created by a migration may have a type with spaces, e.g. 'Decimal(14, 2)'
     if key.startswith('schema.'):
         return compact_type(before) == compact_type(after)
     return before == after
