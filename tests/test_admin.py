@@ -7,6 +7,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import polars as pl
+from parameterized import parameterized
 
 from django.contrib.admin import DateFieldListFilter
 from django.contrib.admin.models import CHANGE, LogEntry
@@ -610,6 +611,26 @@ class ArchiveAdminIndexTest(SuperuserMixin, ArchivedRequestsMixin, TestCase):
 
     def _remove_from_the_storage(self, path):
         get_storage().delete(f'apirequest/{path}')
+
+    @parameterized.expand([('admin', ApiRequestAdmin), ('model', ApiRequest._meta)])
+    def test_ordering_of_the_admin_or_of_the_model_comes_before_the_index_field(self, _, owner):
+        with patch.object(ApiRequestAdmin, 'ordering', None), patch.object(ApiRequest._meta, 'ordering', []), \
+                patch.object(owner, 'ordering', ['status_code']):
+            response = self.client.get(self.url, ARCHIVE)
+
+        self.assertEqual([row.status_code for row in response.context['cl'].result_list], [200, 500, None])
+
+    def test_period_has_the_row_of_its_first_instant(self):
+        day = date(2020, 1, 10)
+        start = _start_of_day(ApiRequest._meta.get_field('requested_at'), day)
+        newest, _oldest = (
+            ApiRequest.objects.create(requested_at=start - timedelta(hours=hours)) for hours in (0, 1)
+        )
+        archive_tables()
+
+        response = self.client.get(self.url, self._period(day, day))
+
+        self.assertEqual(self._ids(response), [newest.id])
 
     def test_file_removed_from_the_storage_shows_an_error_until_the_next_indexing(self):
         self._remove_from_the_storage(self.newest_file)

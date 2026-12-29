@@ -6,6 +6,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import call, patch
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import polars as pl
 
@@ -23,13 +24,37 @@ from parquet_archive.conf import get_storage
 from parquet_archive.models import ArchiveFile
 from parquet_archive.query import (
     EXTRA_COLUMNS, FILE_COLUMN, RAW_VALUES, ArchiveFolder, ArchiveQuery, FileGroup, IndexedQuery, UnsupportedLookup,
-    _s3_storage_options, file_groups, period_bounds
+    _days, _project_datetime, _s3_storage_options, file_groups, period_bounds
 )
 from parquet_archive.schema import start_of_day
 from tests.base import (
     API_REQUEST_CONFIG, SAVED_COLUMNS, ArchivedRequestsMixin, ArchiveStorageMixin, create_policy, save_parquet
 )
 from tests.example.models import ApiRequest, Customer
+
+
+class ProjectDatetimeTest(SimpleTestCase):
+
+    @parameterized.expand([
+        ('naive', True, datetime(2026, 1, 1, 22), '2026-01-02 01:00:00+00:00'),
+        ('aware', True, datetime(2026, 1, 1, 22, tzinfo=ZoneInfo('America/Sao_Paulo')), '2026-01-02 01:00:00+00:00'),
+        ('naive_without_support', False, datetime(2026, 1, 1, 22), '2026-01-01 22:00:00'),
+        ('aware_without_support', False, datetime(2026, 1, 2, 1, tzinfo=dt_timezone.utc), '2026-01-01 22:00:00'),
+    ])
+    def test_datetime_of_a_lookup_is_like_the_columns(self, _, use_tz, value, expected):
+        with self.settings(USE_TZ=use_tz):
+            self.assertEqual(str(_project_datetime(value)), expected)
+
+    @parameterized.expand([
+        ('utc', True, 'UTC', date(2026, 1, 1)),
+        ('without_time_zone', True, None, date(2026, 1, 1)),
+        ('without_support', False, None, date(2026, 1, 2)),
+    ])
+    def test_day_of_a_column_is_in_the_project_time_zone(self, _, use_tz, time_zone, expected):
+        datetimes = pl.Series([datetime(2026, 1, 2, 1)]).dt.replace_time_zone(time_zone)
+
+        with self.settings(USE_TZ=use_tz):
+            self.assertEqual(_days(datetimes).to_list(), [expected])
 
 
 class ArchiveQueryTest(ArchivedRequestsMixin, TestCase):
@@ -151,6 +176,34 @@ class ArchiveQueryTest(ArchivedRequestsMixin, TestCase):
         query, ignored = ArchiveQuery(ApiRequest).search(('status_code__exact', 'url'), term)
 
         self.assertEqual((query.count(), ignored), (count, []))
+
+    @parameterized.expand([('"alpha.example"', 1), ('"alpha example"', 0), ('alpha example', 1), ('', 3)])
+    def test_search_takes_a_quoted_term_whole(self, term, count):
+        query, _ignored = ArchiveQuery(ApiRequest).search(('url',), term)
+
+        self.assertEqual(query.count(), count)
+
+    def test_search_only_by_fields_outside_the_archive_matches_no_row(self):
+        query, ignored = ArchiveQuery(ApiRequest).search(('headers', 'customer__name'), 'beta')
+
+        self.assertEqual((query.count(), ignored), (0, ['headers', 'customer__name']))
+
+    @parameterized.expand([
+        ('text_values', {'status_code__in': [['200', '500']]}, 2),
+        ('one_value', {'status_code__in': [['200']]}, 1),
+        ('without_values', {'status_code__in': []}, 3),
+        ('fk', {'customer__pk__exact': ['0']}, 0),
+    ])
+    def test_filters_with_the_values_of_the_url(self, _, lookups, count):
+        self.assertEqual(ArchiveQuery(ApiRequest).apply_lookups(lookups).count(), count)
+
+    def test_sort_ignores_expressions_and_relations(self):
+        query = ArchiveQuery(ApiRequest)
+
+        by_date = [row.id for row in query.sort([models.F('url').desc(), 'customer__name', 'requested_at'])]
+
+        self.assertEqual(by_date, [request.id for request in self.old_requests])
+        self.assertEqual(query.sort(['customer__name']).count(), 3)
 
     def test_sorts_like_postgres(self):
         query = ArchiveQuery(ApiRequest)
