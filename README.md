@@ -121,8 +121,10 @@ Each file has up to `rows_per_file` rows, which are deleted from the database
 by their primary keys right after it is written. A file is closed earlier when
 the texts of its rows (`TextField` and `JSONField`) pass 64 MiB. If a run fails
 halfway, the next one picks up what is left without duplicating the archive. The
-exception is a process killed between writing a file and deleting its rows: they
-are archived again. Do not call `archive_tables` inside a transaction, which
+exception is a run that stops between writing a file and deleting its rows, when
+the process is killed or the delete fails: they are archived again. The file is
+not removed, since it may be the only copy of the rows, and after a failed delete
+the log has its path. Do not call `archive_tables` inside a transaction, which
 could bring back rows that are already in a file.
 
 Those texts are read when the file is written: a row that was deleted or left the

@@ -63,16 +63,23 @@ def _policies(model_names=None):
     return policies
 
 
+def _hit_time_limit(error):
+    """Whether the error comes from the soft time limit, which a COMMIT replaces with an error of the database."""
+    while error and not isinstance(error, SoftTimeLimitExceeded):
+        error = error.__context__
+    return error is not None
+
+
 def _for_each_policy(policies, run, failure):
     """Runs each policy, logging the ones that fail, and raises ArchiveError with them at the end."""
     errors = {}
     for policy in policies:
         try:
             run(policy)
-        except SoftTimeLimitExceeded:
-            # NOTE: Going on, the hard time limit could kill the worker between writing a file and deleting its rows
-            raise
         except Exception as error:
+            if _hit_time_limit(error):
+                # NOTE: Going on, the hard time limit could kill the worker between writing a file and deleting its rows
+                raise SoftTimeLimitExceeded from error
             logger.exception(failure, policy)
             # NOTE: The error is kept until the end, and its frames would keep the rows of the policy in memory
             traceback.clear_frames(error.__traceback__)
@@ -189,8 +196,10 @@ def _discard(storage, path):
     """Removes a file that may have been written halfway, before its rows are deleted."""
     try:
         storage.delete(path)
-    except Exception:
+    except Exception as error:
         logger.exception('The file %s could not be removed, and its rows are still in the table.', path)
+        if isinstance(error, SoftTimeLimitExceeded):
+            raise
 
 
 class ByteLength(Func):

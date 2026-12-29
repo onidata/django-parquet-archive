@@ -738,6 +738,48 @@ class DeleteCommittedTest(ArchiveStorageMixin, TransactionTestCase):
         self.assertFalse(ApiRequest.objects.exists())
         self.assertEqual(ArchiveFolder(ApiRequest).load().collect().height, 1)
 
+    def _archive_with_failed_commit(self, error, raised=ArchiveError):
+        create_policy()
+        ApiRequest.objects.create(requested_at=timezone.now() - relativedelta(months=6))
+        commit = connection.commit
+        errors = [error]
+
+        def fail_once():
+            if errors:
+                raise errors.pop()
+            commit()
+
+        with patch.object(connection, 'commit', fail_once), \
+                self.assertLogs('parquet_archive.archive', level='WARNING') as logs, self.assertRaises(raised):
+            archive_tables()
+        self.assertTrue(ApiRequest.objects.exists())
+        return logs.output
+
+    @parameterized.expand([
+        ('connection_lost', OperationalError('server closed the connection unexpectedly')),
+        ('refused', IntegrityError('violates foreign key constraint')),
+    ])
+    def test_file_is_kept_and_logged_when_the_commit_fails(self, _, error):
+        logs = self._archive_with_failed_commit(error)
+
+        path, = ArchiveFolder(ApiRequest).paths()
+        self.assertIn(path, logs[0])
+
+    def test_soft_time_limit_during_the_commit_stops_the_run(self):
+        error = OperationalError('the connection is closed')
+        error.__context__ = SoftTimeLimitExceeded()
+
+        self._archive_with_failed_commit(error, raised=SoftTimeLimitExceeded)
+
+    def test_soft_time_limit_during_the_removal_of_the_file_stops_the_run(self):
+        create_policy()
+        ApiRequest.objects.create(requested_at=timezone.now() - relativedelta(months=6))
+
+        with patch.object(InMemoryStorage, 'save', side_effect=OSError('No space left on device')), \
+                patch.object(InMemoryStorage, 'delete', side_effect=SoftTimeLimitExceeded), \
+                self.assertLogs('parquet_archive.archive', level='ERROR'), self.assertRaises(SoftTimeLimitExceeded):
+            archive_tables()
+
 
 class RelationsBlockingDeleteTest(ArchiveStorageMixin, TestCase):
 
