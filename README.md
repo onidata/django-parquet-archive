@@ -45,7 +45,8 @@ STORAGES['parquet_archive'] = {
     'OPTIONS': {'bucket_name': 'my-archive-bucket'},
 }
 
-# Optional: files an admin page with a search or other filters reads at most (default 200)
+# Optional: files an admin page with a search or other filters reads at most (default 200), but files whose periods
+# overlap are read together
 PARQUET_ARCHIVE_MAX_FILES = 200
 ```
 
@@ -125,11 +126,14 @@ exception is a run that stops between writing a file and deleting its rows, when
 the process is killed or the delete fails: they are archived again. The file is
 not removed, since it may be the only copy of the rows, and after a failed delete
 the log has its path. Do not call `archive_tables` inside a transaction, which
-could bring back rows that are already in a file.
+could bring back rows that are already in a file. The delete of each file is a
+transaction, so a custom `delete()` of the queryset cannot use `durable=True`.
 
-Those texts are read when the file is written: a row that was deleted or left the
-filter during the run is not archived, and one that was changed is archived with
-its new texts.
+The rows are read again when their file is written: one that was deleted or left
+the filter during the run is not archived, and one that was changed is archived
+with its new texts and with the other values from the start of the run. When the
+filter follows a relation back to the table itself (e.g. `parent__created_at`),
+only the deleted ones are left out.
 
 Files are stored as `<lowercase model name>/<UTC timestamp>_<uuid>.parquet`.
 
@@ -164,8 +168,8 @@ as saved in the admin:
 - `fields`: `'__all__'` or a list of fields, by name or column name (`customer`
   or `customer_id`);
 - `exclude`: fields left out of the files, whose values are deleted with the
-  rows. The primary key cannot be excluded, and without the date field of the
-  ordering the table has no index field;
+  rows. A field cannot be in both lists, the primary key cannot be excluded, and
+  without the date field of the ordering the table has no index field;
 - `filter`: date fields, as in the form (e.g. `order__cancelled_at`);
 - `ordering`: as in the form. Neither it nor `filter` takes a path through a
   relation with many rows, which would repeat the archived rows;
@@ -186,7 +190,8 @@ key is not a model (`parquet_archive.E002`), an entry does not match its model
 (`E005`). A key of an app that is not installed is only a warning (`W002`), for
 settings shared by projects that install different apps. When the checks are
 skipped (e.g. `call_command('migrate')`), the archive still stops the policy whose
-entry is wrong.
+entry is wrong, but a wrong key (e.g. `example.ApiRequest`, which has to be in
+lowercase) is ignored and its table is archived without the entry.
 
 ## Changes in the model
 
@@ -240,6 +245,8 @@ The admin queues that task by itself (a celery worker is needed) when it lists a
 table that was never indexed or whose ordering changed, with a warning that the
 listing may be missing files for a few minutes. It can also be run by the action
 *Index the archive files of the selected tables* of the policies, or scheduled.
+Both tasks take `model_names`, a list of lowercase model names (e.g.
+`['apirequest']`), to run only the policies of those tables.
 
 A file that cannot be read is skipped with an error in the log. Files without the
 index field (written before it was saved) are left out of the listing, with a
@@ -271,7 +278,10 @@ characters, which may differ from the collation of the database.
 admin that limits there the rows of each user shows every archived row to whoever
 can view the model, and a `list_display` method that reads an annotation needs a
 default (e.g. `getattr(obj, 'total', None)`). The detail page follows
-`has_view_permission(request, obj)` and the `exclude` of the admin.
+`has_view_permission(request, obj)` and the `exclude` of the admin, but not its
+`fields`, `fieldsets` nor form: a field to hide goes in `exclude`. The object is
+no longer in the table: the page is refused when a permission looks it up there,
+or when a permission or `get_exclude` follows a relation deleted since.
 
 Files written before a field changed type are still read, with the values
 converted to the current type (dates and datetimes in the project time zone). A
@@ -284,7 +294,7 @@ policy later are empty in older files.
 In tables with an index field, each page reads only the files it needs:
 
 - the filter of the index field lists the months, and the days of the month
-  shown, that the files cover;
+  shown, that the files cover, up to ten years ahead;
 - without other filters, search or ordering by another column, the count comes
   from the index and each page reads only its files, in any period;
 - otherwise the page reads the files of the period. When they are more than

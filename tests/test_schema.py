@@ -16,7 +16,7 @@ from django.utils import timezone
 from parquet_archive.models import orphan_columns
 from parquet_archive.schema import (
     TIMESTAMPED_FILE_REGEX, date_field_paths, day_of, index_value, model_folder, new_parquet_path,
-    polars_type_for_field, relations_blocking_delete, repeats_rows, sort_newest_first, start_of_day,
+    polars_type_for_field, reads_own_table, relations_blocking_delete, repeats_rows, sort_newest_first, start_of_day,
     to_polars_schema, widens
 )
 from tests.example.models import ApiRequest, Customer, Order
@@ -159,6 +159,46 @@ class SchemaTest(SimpleTestCase):
     ])
     def test_path_that_repeats_the_rows(self, _, model, path, repeats):
         self.assertIs(repeats_rows(model, path), repeats)
+
+    @isolate_apps('tests.example')
+    def test_path_that_goes_back_to_the_table_of_the_model(self):
+        class Batch(models.Model):
+            last_node = models.ForeignKey('Node', on_delete=models.SET_NULL, null=True)
+            closed_at = models.DateTimeField()
+
+            class Meta:
+                app_label = 'example'
+
+        class Node(models.Model):
+            created_at = models.DateTimeField()
+            parent = models.ForeignKey('self', on_delete=models.SET_NULL, null=True)
+            origin = models.ForeignKey('NodeProxy', on_delete=models.SET_NULL, null=True)
+            batch = models.ForeignKey(Batch, on_delete=models.SET_NULL, null=True)
+
+            class Meta:
+                app_label = 'example'
+
+        class NodeProxy(Node):
+            class Meta:
+                app_label = 'example'
+                proxy = True
+
+        class Leaf(Node):
+            class Meta:
+                app_label = 'example'
+
+        for model, path, expected in (
+            (Node, 'created_at', False),
+            (Node, 'batch__closed_at', False),
+            (Node, 'parent__created_at', True),
+            (Node, 'origin__created_at', True),
+            (Node, 'batch__last_node__created_at', True),
+            (NodeProxy, 'parent__created_at', True),
+            (Leaf, 'node_ptr__created_at', False),
+            (Leaf, 'parent__created_at', True),
+        ):
+            with self.subTest(model=model.__name__, path=path):
+                self.assertIs(reads_own_table(model, path), expected)
 
     def test_model_folder_is_the_lowercase_class_name(self):
         self.assertEqual(model_folder(ApiRequest), 'apirequest')

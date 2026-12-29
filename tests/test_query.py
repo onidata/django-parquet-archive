@@ -96,6 +96,7 @@ class ArchiveQueryTest(ArchivedRequestsMixin, TestCase):
         ('isnull', {'status_code__isnull': [True]}, 1),
         ('in', {'method__in': [['get', 'put']]}, 1),
         ('in_of_a_multi_select_filter', {'method__in': ['get', 'put']}, 1),
+        ('in_of_a_set', {'method__in': {'get', 'put'}}, 1),
         ('icontains', {'url__icontains': ['BETA']}, 2),
         ('iexact', {'method__iexact': ['POST']}, 2),
         ('contains', {'url__contains': ['beta']}, 2),
@@ -296,6 +297,28 @@ class ForeignKeyToFieldTest(SimpleTestCase):
             query.apply_lookups({'country__pk__exact': ['1']})
 
 
+class GeneratedFieldTest(SimpleTestCase):
+
+    @isolate_apps('tests.example')
+    def test_values_are_converted_like_the_output_field(self):
+        class Product(models.Model):
+            details = models.GeneratedField(
+                expression=models.F('data'), output_field=models.JSONField(), db_persist=True
+            )
+            total = models.GeneratedField(
+                expression=models.F('price') * 2, output_field=models.IntegerField(), db_persist=True
+            )
+
+            class Meta:
+                app_label = 'example'
+
+        frame = pl.LazyFrame({'id': [1, 2], 'details': ['{"a": 1}', '{"a": 2}'], 'total': [10, 20]})
+        query = ArchiveQuery(Product, ArchiveFolder(Product), frame)
+
+        row, = query.apply_lookups({'total__gte': ['15']})
+        self.assertEqual((row.pk, row.details, row.total), (2, {'a': 2}, 20))
+
+
 class FakeS3Storage:
     bucket_name = 'bucket'
     location = 'prefix'
@@ -440,6 +463,16 @@ class ChangedColumnTypesTest(SimpleTestCase):
         self.assertEqual([row.status_code for row in query.apply_lookups({'status_code__gte': ['100']})], [200])
         self.assertEqual([row.status_code for row in query.sort(['status_code'])], [50, 200, 'abc'])
         self.assertEqual(self._query([old], schema_of=new).apply_lookups({'status_code': ['200']}).count(), 1)
+
+    def test_number_in_the_older_files_of_a_field_that_is_now_text(self, _):
+        old, new = self._write_old_and_new('method', (10, pl.Int64), ('get', pl.String))
+        query = self._query([old, new])
+
+        rows = self._rows(query)
+
+        self.assertEqual((rows[self.old_id].method, rows[self.new_id].method), ('10', 'get'))
+        self.assertEqual([row.id for row in query.apply_lookups({'method__exact': ['10']})], [self.old_id])
+        self.assertEqual(self._query([old]).apply_lookups({'method__exact': ['10']}).count(), 1)
 
     def test_text_in_the_older_files_of_a_field_that_is_now_a_boolean(self, _):
         text_id = uuid4()

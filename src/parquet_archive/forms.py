@@ -152,6 +152,13 @@ class ArchivePolicyForm(forms.ModelForm):
             date_choices.setdefault(path, path)
         self.fields['date_fields'].choices = list(date_choices.items())
 
+        # NOTE: So does a saved unit (e.g. weeks), otherwise the browser sends the first one
+        unit_choices = dict(ArchivePolicy.TimeUnit.choices)
+        saved_unit = self.initial.get('unit')
+        if saved_unit:
+            unit_choices.setdefault(saved_unit, saved_unit)
+        self.fields['unit'].choices = list(unit_choices.items())
+
         ordering_choices = {'': '---------'}
         for field in model._meta.concrete_fields:
             ordering_choices[field.attname] = gettext('%(field)s (ascending)') % {'field': field.attname}

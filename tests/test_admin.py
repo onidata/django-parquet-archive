@@ -9,22 +9,26 @@ from uuid import uuid4
 import polars as pl
 from parameterized import parameterized
 
+from django.contrib import admin
 from django.contrib.admin import DateFieldListFilter
 from django.contrib.admin.models import CHANGE, LogEntry
 from django.contrib.admin.utils import quote
 from django.contrib.admin.views.main import ChangeList
 from django.contrib.auth.models import Permission, User
 from django.contrib.contenttypes.models import ContentType
+from django.core.files.base import ContentFile
 from django.core.paginator import Paginator
 from django.db import connection
-from django.test import TestCase, override_settings
+from django.test import RequestFactory, TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.formats import date_format
 from django.utils.http import urlencode
 
-from parquet_archive.admin import ArchiveChangeList, ArchiveDayFilter, DataSourceFilter, _start_of_day
+from parquet_archive.admin import (
+    ArchiveAdminMixin, ArchiveChangeList, ArchiveDayFilter, DataSourceFilter, _start_of_day
+)
 from parquet_archive.archive import archive_tables, index_files
 from parquet_archive.conf import get_storage
 from parquet_archive.models import ArchiveFile, ArchivePolicy
@@ -385,6 +389,48 @@ class ArchiveAdminMixinTest(SuperuserMixin, ArchivedRequestsMixin, TestCase):
 
         self.assertEqual((allowed.status_code, refused.status_code), (200, 403))
 
+    def test_detail_is_refused_when_the_permission_follows_a_deleted_relation(self):
+        customer = Customer.objects.create(name='Alice')
+        request = ApiRequest.objects.create(requested_at=self.old_requests[0].requested_at, customer=customer)
+        archive_tables()
+
+        def has_view_permission(model_admin, request, obj=None):
+            return obj is None or obj.customer.name == 'Alice'
+
+        with patch.object(ApiRequestAdmin, 'has_view_permission', has_view_permission), \
+                patch.object(ApiRequestAdmin, 'has_change_permission', return_value=False):
+            allowed = self.client.get(self._detail_url(request.pk))
+            customer.delete()
+            refused = self.client.get(self._detail_url(request.pk))
+
+        self.assertEqual((allowed.status_code, refused.status_code), (200, 403))
+
+    def test_paginator_of_an_admin_with_a_shorter_signature(self):
+        class ShorterAdmin(admin.ModelAdmin):
+
+            def get_paginator(self, request, queryset, per_page):
+                return Paginator(queryset, per_page)
+
+        class RequestAdmin(ArchiveAdminMixin, ShorterAdmin):
+            pass
+
+        paginator = RequestAdmin(ApiRequest, admin.site).get_paginator(RequestFactory().get('/'), [1, 2, 3], 2)
+
+        self.assertEqual(paginator.num_pages, 2)
+
+    def test_message_of_the_archive_is_in_the_page_that_the_admin_renders(self):
+        view = admin.ModelAdmin.changelist_view
+
+        def rendered_view(model_admin, request, extra_context=None):
+            return view(model_admin, request, extra_context).render()
+
+        with patch.object(admin.ModelAdmin, 'changelist_view', rendered_view):
+            archived = self.client.get(self.url, ARCHIVE)
+            database = self.client.get(self.url)
+
+        self.assertContains(archived, 'Showing archived rows')
+        self.assertNotContains(database, 'Showing archived rows')
+
     def test_detail_leaves_out_the_fields_in_the_exclude_of_the_admin(self):
         with patch.object(ApiRequestAdmin, 'exclude', ('body', 'customer')):
             response = self.client.get(self._detail_url(self.old_requests[0].pk))
@@ -413,6 +459,54 @@ class ArchiveAdminMixinTest(SuperuserMixin, ArchivedRequestsMixin, TestCase):
         self.assertContains(response, 'Bob')
         reads = [query for query in queries if 'FROM "example_customer" WHERE' in query['sql']]
         self.assertEqual(len(reads), 1)
+
+    def test_list_select_related_of_a_row_deleted_after_the_archive_leaves_the_cell_empty(self):
+        Customer.objects.all().delete()
+
+        def customer_name(model_admin, obj):
+            return obj.customer.name if obj.customer_id else ''
+
+        with patch.object(ApiRequestAdmin, 'customer_name', customer_name, create=True), \
+                patch.object(ApiRequestAdmin, 'list_display', ('id', 'customer_name')), \
+                patch.object(ApiRequestAdmin, 'list_select_related', ('customer',)):
+            response = self.client.get(self.url, ARCHIVE)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, 'Alice')
+
+    def test_changelist_can_be_queried_again_by_the_project(self):
+        response = self.client.get(self.url, {**ARCHIVE, 'method__exact': 'get'})
+        cl = response.context['cl']
+
+        self.assertEqual(cl.get_queryset(response.wsgi_request).count(), cl.result_count)
+
+    def test_list_shows_the_column_of_a_foreign_key(self):
+        with patch.object(ApiRequestAdmin, 'list_display', ('id', 'customer_id')):
+            response = self.client.get(self.url, ARCHIVE)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, f'<td class="field-customer_id">{Customer.objects.get().pk}</td>', html=True)
+
+    def test_calls_the_queryset_of_the_admin_as_often_as_the_list_of_the_database(self):
+        calls = []
+        for params in ({}, ARCHIVE):
+            with patch.object(ApiRequestAdmin, 'get_queryset', return_value=ApiRequest.objects.all()) as get_queryset:
+                self.client.get(self.url, params)
+            calls.append(get_queryset.call_count)
+
+        self.assertEqual(calls[0], calls[1])
+
+    def test_detail_is_refused_when_its_exclude_follows_a_deleted_row(self):
+        with_customer = next(request for request in self.old_requests if request.customer_id)
+        Customer.objects.all().delete()
+
+        def get_exclude(model_admin, request, obj=None):
+            return ('body',) if obj and obj.customer.name == 'Bob' else ()
+
+        with patch.object(ApiRequestAdmin, 'get_exclude', get_exclude):
+            response = self.client.get(self._detail_url(with_customer.pk))
+
+        self.assertEqual(response.status_code, 403)
 
     @skipUnless(ClientError, 'the s3 extra is not installed')
     def test_folder_that_s3_refuses_to_list_shows_the_error(self):
@@ -802,6 +896,26 @@ class ArchiveAdminIndexTest(SuperuserMixin, ArchivedRequestsMixin, TestCase):
             with self.subTest(value=value):
                 self.assertContains(detail, value)
 
+    def test_detail_leaves_out_the_removed_fields_in_the_exclude_of_the_admin(self):
+        day = self.days[0] - timedelta(days=10)
+        save_parquet(f'{uuid4()}.parquet', {
+            'id': [str(uuid4())],
+            'requested_at': [timezone.make_aware(datetime.combine(day, time(12))).astimezone(dt_timezone.utc)],
+            'document': ['123'],
+            'partner_id': [456],
+            'removed_field': ['old value'],
+        })
+        index_files()
+
+        cl = self.client.get(self.url, self._period(day, day)).context['cl']
+        with patch.object(ApiRequestAdmin, 'exclude', ('document', 'partner')):
+            detail = self.client.get(cl.url_for_result(cl.result_list[0]))
+
+        labels = [str(label) for label, _value in detail.context['fields']]
+        self.assertIn('removed_field', labels)
+        self.assertNotIn('document', labels)
+        self.assertNotIn('partner_id', labels)
+
     def test_detail_of_a_row_whose_primary_key_the_field_no_longer_converts(self):
         day = self.days[0] - timedelta(days=10)
         save_parquet(f'{uuid4()}.parquet', {
@@ -933,3 +1047,29 @@ class ArchiveAdminDateIndexTest(SuperuserMixin, ArchiveStorageMixin, TestCase):
         detail = self.client.get(cl.url_for_result(cl.result_list[0]))
 
         self.assertContains(detail, 'payment 12')
+
+    def test_detail_of_a_row_indexed_when_the_field_was_a_datetime(self):
+        for file in ArchiveFile.objects.all():
+            file.min_date = file.max_date = file.min_date + timedelta(hours=15)
+            file.save()
+        cl = self.client.get(self.url, ARCHIVE).context['cl']
+
+        detail = self.client.get(cl.url_for_result(cl.result_list[0]))
+
+        self.assertContains(detail, 'payment 12')
+
+    def test_row_with_the_last_date_that_python_has(self):
+        file = io.BytesIO()
+        pl.DataFrame({'id': [99], 'paid_on': [date.max], 'description': ['no date']}).write_parquet(file)
+        get_storage().save('payment/20260101T000000_last.parquet', ContentFile(file.getvalue()))
+        index_files()
+
+        response = self.client.get(self.url, ARCHIVE)
+        cl = response.context['cl']
+        until_the_last = self.client.get(self.url, {**ARCHIVE, 'paid_on__lte': '9999-12-31'}).context['cl']
+        detail = self.client.get(cl.url_for_result(cl.result_list[0]))
+
+        self.assertEqual([row.id for row in cl.result_list], [99, *(row.id for row in reversed(self.payments))])
+        self.assertEqual(until_the_last.result_count, 4)
+        self.assertNotContains(response, 'paid_on__gte=9999')
+        self.assertContains(detail, 'no date')

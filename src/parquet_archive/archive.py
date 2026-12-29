@@ -124,7 +124,7 @@ def _changed_columns(data_frame, columns):
     changed = []
     for name, values in columns.items():
         series = data_frame[name]
-        # polars refuses a value of another type in these columns instead of changing it
+        # polars refuses a value of another type in these columns instead of changing it, but True, which is 1 in Int64
         if series.dtype in UNCHANGED_TYPES:
             continue
         for value, written in zip(values, series.to_list()):
@@ -251,14 +251,11 @@ def _read_long_columns(info, columns, pks):
     file, the long texts do not come all at once in a chunk of the cursor.
     """
     long_columns = _long_columns(info)
-    if not long_columns:
-        return columns, pks
-
     model = info['model']
     pk = model._meta.pk.attname
     rows = {}
     for start in range(0, len(pks), READ_BATCH_SIZE):
-        batch = model.objects.filter(info['filter'], pk__in=pks[start:start + READ_BATCH_SIZE])
+        batch = model.objects.filter(info['recheck_filter'], pk__in=pks[start:start + READ_BATCH_SIZE])
         rows.update((row[pk], row) for row in _values(info, batch, long_columns))
 
     kept = [index for index, row_pk in enumerate(pks) if row_pk in rows]
@@ -455,6 +452,11 @@ def _index_policy_files(policy):
 
     if missing and not read and len(missing) == len(paths):
         raise ArchiveError(f'None of the {len(missing)} archive files of {policy} could be read.')
+
+    if files.exclude(field=index_field or '').exists():
+        # NOTE: With the request of the admin still pending, it is only queued again after INDEXING_RETRY_AFTER, and not
+        # on every page
+        return
 
     policy.indexed_at = timezone.now()
     policy.save(update_fields=['indexed_at'])

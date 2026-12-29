@@ -45,6 +45,9 @@ PERIOD_LOOKUPS = ('gt', 'gte', 'lt', 'lte')
 
 SCHEMA_READ_ATTEMPTS = 5
 
+# A later date (e.g. 9999-12-31, for no date) has no link in the filter, which would list every month until then
+FILTER_AHEAD = timedelta(days=3650)
+
 
 def _start_of_day(field, day):
     """Start of the day in the type of the field."""
@@ -68,8 +71,9 @@ def _queue_indexing(policy):
 def _covered_days(files):
     """Days that the files cover, from newest to oldest."""
     days = set()
+    limit = timezone.now() + FILTER_AHEAD
     for file in files:
-        day, last_day = day_of(file.min_date), day_of(file.max_date)
+        day, last_day = day_of(file.min_date), day_of(min(file.max_date, limit))
         while day <= last_day:
             days.add(day)
             day += timedelta(days=1)
@@ -182,7 +186,9 @@ class ArchiveChangeList(ChangeList):
         lookups = dict(remaining_lookup_params)
         for list_filter in field_filters:
             lookups.update(list_filter.used_parameters)
-        ordering = self.get_ordering(request, self.root_queryset)
+        # NOTE: This call replaces root_queryset, and a project may call it again, e.g. for a total
+        self.database_queryset = getattr(self, 'database_queryset', self.root_queryset)
+        ordering = self.get_ordering(request, self.database_queryset)
         has_ordering = ORDER_VAR in self.params or self.model_admin.get_ordering(request) or self.lookup_opts.ordering
         if self.index_field and not has_ordering:
             ordering = [f'-{self.index_field}', *ordering]
@@ -364,9 +370,19 @@ class ArchiveChangeList(ChangeList):
                 field = self.lookup_opts.get_field(field_name)
             except FieldDoesNotExist:
                 continue
-            if field.many_to_one and field.attname in self.queryset.columns:
+            # The name of the column (e.g. customer_id) also finds the field, but shows only the id
+            if field.many_to_one and field.name == field_name and field.attname in self.queryset.columns:
                 relations.append(field_name)
         prefetch_related_objects(self.result_list, *relations)
+        # NOTE: The prefetch leaves None for a row deleted after the archive. Without it the access raises DoesNotExist,
+        # which the list shows as empty, instead of an AttributeError in a method that only checks the id
+        for field_name in set(relations).difference(self.list_display):
+            field = self.lookup_opts.get_field(field_name)
+            for result in self.result_list:
+                if getattr(result, field.attname) is not None and field.get_cached_value(result) is None:
+                    field.delete_cached_value(result)
+        # NOTE: Only here: an invalid parameter redirects to the list of the database, which would show the message
+        messages.info(request, _('Showing archived rows (parquet files), read-only.'))
 
     def url_for_result(self, result):
         url = reverse(
@@ -415,18 +431,11 @@ class ArchiveAdminMixin:
             return super().get_actions(request)
         return super().get_actions(request, action_location=action_location)
 
-    def changelist_view(self, request, extra_context=None):
-        response = super().changelist_view(request, extra_context=extra_context)
-        # NOTE: An invalid parameter redirects to the list of the database, which would show the message
-        if self.is_archive(request) and response.status_code == 200:
-            self.message_user(request, _('Showing archived rows (parquet files), read-only.'), messages.INFO)
-        return response
-
-    def get_paginator(self, request, queryset, per_page, orphans=0, allow_empty_first_page=True):
+    def get_paginator(self, request, queryset, per_page, *args, **kwargs):
         if self.is_archive(request):
             # NOTE: The paginator of the admin may count with SQL (e.g. an estimate)
-            return Paginator(queryset, per_page, orphans, allow_empty_first_page)
-        return super().get_paginator(request, queryset, per_page, orphans, allow_empty_first_page)
+            return Paginator(queryset, per_page, *args, **kwargs)
+        return super().get_paginator(request, queryset, per_page, *args, **kwargs)
 
     def get_urls(self):
         info = self.opts.app_label, self.opts.model_name
@@ -449,14 +458,15 @@ class ArchiveAdminMixin:
         if index_field:
             date_field = self.model._meta.get_field(index_field)
             try:
-                at, _end = index_range(date_field.to_python(request.GET['at']))
+                at, end = index_range(date_field.to_python(request.GET['at']))
                 day = day_of(at)
                 changelist_params[f'{index_field}__gte'] = str(_start_of_day(date_field, day))
-                changelist_params[f'{index_field}__lt'] = str(_start_of_day(date_field, day + timedelta(days=1)))
+                if day < date.max:
+                    changelist_params[f'{index_field}__lt'] = str(_start_of_day(date_field, day + timedelta(days=1)))
             except (KeyError, TypeError, ValidationError, ValueError, OverflowError):
                 raise Http404(_('Invalid or missing date of the row (at).'))
             paths = ArchiveFile.objects.filter(
-                content_type=policy.content_type, field=index_field, min_date__lte=at, max_date__gte=at
+                content_type=policy.content_type, field=index_field, min_date__lt=end, max_date__gte=at
             ).values_list('path', flat=True)
 
         changelist_url = reverse(
@@ -487,9 +497,14 @@ class ArchiveAdminMixin:
             return redirect(changelist_url)
         if not rows:
             raise Http404(_('Row %(pk)s not found in the archive.') % {'pk': object_id})
-        if not self.has_view_or_change_permission(request, rows[0]):
+        try:
+            allowed = self.has_view_or_change_permission(request, rows[0])
+            exclude = self.get_exclude(request, rows[0]) or ()
+        except ObjectDoesNotExist:
+            # NOTE: The methods of the project may follow a relation whose row was deleted after the archive
+            allowed = False
+        if not allowed:
             raise PermissionDenied
-        exclude = self.get_exclude(request, rows[0]) or ()
 
         context = {
             **self.admin_site.each_context(request),
@@ -504,6 +519,7 @@ class ArchiveAdminMixin:
                 # Columns of the fields removed from the model
                 (name, display_for_value(value, self.get_empty_value_display()))
                 for name, value in getattr(rows[0], EXTRA_COLUMNS).items()
+                if name not in exclude and name.removesuffix('_id') not in exclude
             ],
             'changelist_url': changelist_url,
         }

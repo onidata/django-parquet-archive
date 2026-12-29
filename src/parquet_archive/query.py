@@ -1,8 +1,9 @@
 import json
 import operator
 import posixpath
+from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone as dt_timezone
+from datetime import date, datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal
 from functools import reduce
 
@@ -28,6 +29,11 @@ try:
     S3_ERRORS = (BotoCoreError, ClientError)
 except ImportError:  # The s3 extra is optional
     S3Boto3Storage, S3_ERRORS = None, ()
+
+
+def _value_field(field):
+    """Field that converts the values: a GeneratedField leaves them as they are."""
+    return field.output_field if isinstance(field, models.GeneratedField) else field
 
 
 def _exact(column, value):
@@ -176,8 +182,8 @@ class ArchiveFolder:
     def _align_types(self, frame):
         """
         Converts the columns written before a field changed type to the current
-        one: dates and datetimes in the project time zone, and text to number
-        or boolean, empty where it does not convert and kept in a
+        one: dates and datetimes in the project time zone, any type to text, and
+        text to number or boolean, empty where it does not convert and kept in a
         RAW_TEXT_PREFIX column. Columns that are no longer fields become text.
         """
         fields = self.model._meta.concrete_fields
@@ -199,7 +205,10 @@ class ArchiveFolder:
             expressions.append((cs.by_name(date_fields, require_all=False) & cs.datetime()).map_batches(
                 _days, return_dtype=pl.Date, is_elementwise=True
             ))
-        other_fields = [attname for attname in attnames if attname not in date_fields]
+        text_fields = [field.attname for field in fields if polars_type_for_field(field) == 'String']
+        not_text = castable_to_text - cs.string()
+        expressions.append((cs.by_name(text_fields, require_all=False) & not_text).cast(pl.String))
+        other_fields = [attname for attname in attnames if attname not in (*date_fields, *text_fields)]
         if settings.USE_TZ:
             # NOTE: polars writes a datetime column without any value in the file without time zone
             expressions.append(
@@ -231,7 +240,11 @@ def index_range(value):
     if isinstance(value, datetime):
         low = _project_datetime(value)
         return low, low + timedelta(microseconds=1)
-    return index_value(value), index_value(value + timedelta(days=1))
+    low = index_value(value)
+    if value == date.max:
+        # NOTE: There is no next day, and the index has the midnight of the date
+        return low, low + timedelta(microseconds=1)
+    return low, index_value(value + timedelta(days=1))
 
 
 def period_bounds(field, lookups):
@@ -393,7 +406,7 @@ class ArchiveQuery:
         return field.attname, field, lookup_type
 
     def _to_column_value(self, column, field, value):
-        value = field.to_python(value)
+        value = _value_field(field).to_python(value)
         if value is None:
             return None
 
@@ -432,7 +445,7 @@ class ArchiveQuery:
                 continue
 
             column, field, lookup_type = self._resolve_lookup(lookup)
-            if lookup_type == 'in' and not isinstance(values[0], (list, tuple)):
+            if lookup_type == 'in' and (isinstance(values[0], str) or not isinstance(values[0], Iterable)):
                 # NOTE: The filters of Django have a list of lists here, and multi-select filters of other packages the
                 # list of the values
                 values = [values]
@@ -502,6 +515,7 @@ class ArchiveQuery:
     def _from_parquet_value(field, value):
         if value is None:
             return None
+        field = _value_field(field)
         if field.get_internal_type() == 'JSONField':
             return json.loads(value, cls=field.decoder)
         return field.to_python(value)

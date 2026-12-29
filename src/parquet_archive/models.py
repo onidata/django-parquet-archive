@@ -15,8 +15,8 @@ from django.utils.translation import gettext_lazy as _
 
 from parquet_archive.conf import ALL_FIELDS, get_column_spec
 from parquet_archive.schema import (
-    field_of_path, is_date_path, polars_type_for_field, relations_blocking_delete, repeats_rows, to_polars_schema,
-    type_of_path, widens
+    field_of_path, is_date_path, polars_type_for_field, reads_own_table, relations_blocking_delete, repeats_rows,
+    to_polars_schema, type_of_path, widens
 )
 
 INDEXING_RETRY_AFTER = timedelta(hours=1)
@@ -389,12 +389,17 @@ class ArchivePolicy(models.Model):
 
     def get_archive_info(self):
         types = self.get_column_types()
+        model, rows_filter = self.content_type.model_class(), self.get_filter()
+        # NOTE: The delete of the previous files sets a foreign key to the table itself to null, which takes the row out
+        # of a filter that follows it, and the key would be in no file
+        reads_itself = any(reads_own_table(model, path) for path in self.get_filter_fields())
         return {
             'rows_per_file': self.config['rows_per_file'],
             'content_type': self.content_type,
             'index_field': self.get_index_field(),
-            'model': self.content_type.model_class(),
-            'filter': self.get_filter(),
+            'model': model,
+            'filter': rows_filter,
+            'recheck_filter': Q() if reads_itself else rows_filter,
             'ordering': self.get_ordering(),
             'schema': to_polars_schema(types),
             'json_columns': [column for column, type_name in types.items() if type_name == 'Json'],

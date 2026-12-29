@@ -426,6 +426,25 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         self.assertNotIn(str(created_during[0].id), data_frame['id'].to_list())
         self.assertTrue(ApiRequest.objects.filter(id=created_during[0].id).exists())
 
+    def test_row_that_follows_a_parent_archived_in_a_previous_file_keeps_its_link(self):
+        ApiRequest.objects.all().delete()
+        old = timezone.now() - relativedelta(years=1)
+        parents = [ApiRequest.objects.create(requested_at=old + timedelta(days=index)) for index in range(2)]
+        children = [ApiRequest.objects.create(requested_at=timezone.now(), retry_of=parent) for parent in parents]
+        policy = ArchivePolicy.objects.get()
+        policy.config['filter']['fields'] = ['requested_at', 'retry_of__requested_at']
+        policy.config['ordering'] = ['requested_at']
+        policy.save()
+
+        archive_tables()
+
+        _, data_frame = self._read_parquets()
+        self.assertEqual(dict(data_frame.select('id', 'retry_of_id').iter_rows()), {
+            **{str(parent.pk): None for parent in parents},
+            **{str(child.pk): str(child.retry_of_id) for child in children},
+        })
+        self.assertFalse(ApiRequest.objects.exists())
+
     def test_deletes_one_batch_per_file(self):
         with CaptureQueriesContext(connection) as queries:
             archive_tables()
@@ -606,7 +625,11 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         self.assertEqual(data_frame['id'].to_list(), [str(request.id) for request in self.old_requests])
         self.assertEqual(ApiRequest.objects.count(), 1)
 
-    def test_skips_the_rows_that_left_the_table_or_the_filter_after_the_cursor_read_them(self):
+    @parameterized.expand([
+        ('with_long_columns', []),
+        ('without_long_columns', ['body']),
+    ])
+    def test_skips_the_rows_that_left_the_table_or_the_filter_after_the_cursor_read_them(self, _, exclude):
         ArchivePolicy.objects.update(config={**API_REQUEST_CONFIG, 'rows_per_file': 3000})
         read_long_columns = archive._read_long_columns
         gone, now_recent, kept = self.old_requests
@@ -616,7 +639,9 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
             ApiRequest.objects.filter(id=now_recent.id).update(requested_at=timezone.now())
             return read_long_columns(*args)
 
-        with patch('parquet_archive.archive._read_long_columns', side_effect=change_rows_first):
+        columns = {'example.apirequest': {'exclude': ['headers', 'duration', 'external_code', *exclude]}}
+        with self.settings(PARQUET_ARCHIVE_COLUMNS=columns), \
+                patch('parquet_archive.archive._read_long_columns', side_effect=change_rows_first):
             archive_tables()
 
         _, data_frame = self._read_parquets()
@@ -1045,6 +1070,22 @@ class IndexFilesTest(ArchiveStorageMixin, TestCase):
 
         self.assertEqual(self._registered(), self.registered)
         self.assertIn('apirequest/20250101T000000_broken.parquet could not be indexed', logs.output[0])
+
+    def test_file_of_another_field_that_cannot_be_read_does_not_queue_the_indexing_on_every_page(self):
+        path = ArchiveFile.objects.values_list('path', flat=True)[0]
+        ArchiveFile.objects.filter(path=path).update(field='other')
+        self.assertTrue(self.policy.claim_indexing())
+
+        with patch.object(archive, '_read_file_stats', side_effect=OSError('S3 unavailable')), \
+                self.assertLogs('parquet_archive.archive', level='ERROR'):
+            index_files()
+
+        self.assertFalse(self.policy.claim_indexing())
+
+        index_files()
+
+        self.assertEqual(self._registered(), self.registered)
+        self.assertTrue(self.policy.claim_indexing())
 
     def test_policy_that_fails_does_not_stop_the_others(self):
         payment_policy = create_policy(Payment, config=PAYMENT_CONFIG)

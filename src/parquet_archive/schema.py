@@ -201,20 +201,31 @@ def is_date_path(model, path):
     return field is not None and field.get_internal_type() in DATE_FIELD_TYPES
 
 
-def repeats_rows(model, path):
-    """Whether a lookup path goes through a relation with many rows, whose join repeats the rows of the model."""
+def _relations_of_path(model, path):
     opts = model._meta
     for name in path.split(LOOKUP_SEP):
         try:
             field = opts.pk if name == 'pk' else opts.get_field(name)
         except FieldDoesNotExist:
-            return False
+            return
         if field.related_model is None:
-            return False
-        if field.one_to_many or field.many_to_many:
-            return True
+            return
+        yield field
         opts = field.related_model._meta
-    return False
+
+
+def repeats_rows(model, path):
+    """Whether a lookup path goes through a relation with many rows, whose join repeats the rows of the model."""
+    return any(field.one_to_many or field.many_to_many for field in _relations_of_path(model, path))
+
+
+def reads_own_table(model, path):
+    """Whether a lookup path goes through a relation back to the table of the model, e.g. parent__created_at."""
+    tables = {parent._meta.concrete_model for parent in (model, *model._meta.get_parent_list())}
+    return any(
+        field.related_model._meta.concrete_model in tables and not getattr(field.remote_field, 'parent_link', False)
+        for field in _relations_of_path(model, path)
+    )
 
 
 def relations_blocking_delete(model):
