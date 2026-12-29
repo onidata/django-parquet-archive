@@ -1,4 +1,5 @@
 import io
+import json
 import posixpath
 import tempfile
 from datetime import date, datetime, timedelta, timezone as dt_timezone
@@ -13,7 +14,9 @@ from dateutil.relativedelta import relativedelta
 from parameterized import parameterized
 
 from django.core.files.base import ContentFile
+from django.db import models
 from django.test import SimpleTestCase, TestCase, override_settings
+from django.test.utils import isolate_apps
 from django.utils import timezone
 
 from parquet_archive.archive import archive_tables, index_files
@@ -68,6 +71,7 @@ class ArchiveQueryTest(ArchivedRequestsMixin, TestCase):
         ('gte', {'status_code__gte': ['400']}, 1),
         ('isnull', {'status_code__isnull': [True]}, 1),
         ('in', {'method__in': [['get', 'put']]}, 1),
+        ('in_of_a_multi_select_filter', {'method__in': ['get', 'put']}, 1),
         ('icontains', {'url__icontains': ['BETA']}, 2),
         ('iexact', {'method__iexact': ['POST']}, 2),
         ('contains', {'url__contains': ['beta']}, 2),
@@ -101,6 +105,29 @@ class ArchiveQueryTest(ArchivedRequestsMixin, TestCase):
         with self.assertRaises(UnsupportedLookup):
             ArchiveQuery(ApiRequest).apply_lookups({lookup: ['1']})
 
+    def test_date_without_time_zone_is_in_the_project_time_zone(self):
+        request = self.old_requests[1]
+        text = timezone.localtime(request.requested_at).replace(tzinfo=None).isoformat()
+
+        query = ArchiveQuery(ApiRequest).apply_lookups({'requested_at__exact': [text]})
+
+        self.assertEqual([row.id for row in query], [request.id])
+
+    def test_largest_decimal_that_polars_compares(self):
+        query = ArchiveQuery(ApiRequest).apply_lookups({'amount__lt': [f'{"9" * 36}.99']})
+
+        self.assertEqual(query.count(), 1)
+
+    @parameterized.expand([
+        ('integer', 'status_code__exact', '9' * 39),
+        ('decimal', 'amount__exact', '9' * 39),
+        ('decimal_places', 'amount__exact', '1E-39'),
+        ('exponent', 'amount__exact', '1E+39'),
+    ])
+    def test_number_larger_than_polars_compares_is_an_invalid_value(self, _, lookup, value):
+        with self.assertRaises(ValueError):
+            ArchiveQuery(ApiRequest).apply_lookups({lookup: [value]})
+
     def test_search_combines_terms_and_ignores_fields_outside_the_archive(self):
         query, ignored = ArchiveQuery(ApiRequest).search(
             ('headers', 'body', 'url', 'customer__name'), 'beta timeout'
@@ -119,6 +146,12 @@ class ArchiveQueryTest(ArchivedRequestsMixin, TestCase):
 
         self.assertEqual(query.count(), count)
         self.assertEqual(ignored, [])
+
+    @parameterized.expand([('500', 1), ('beta', 2), ('beta 500', 1), ('nowhere', 0)])
+    def test_search_term_that_a_field_does_not_convert_matches_no_row_by_it(self, term, count):
+        query, ignored = ArchiveQuery(ApiRequest).search(('status_code__exact', 'url'), term)
+
+        self.assertEqual((query.count(), ignored), (count, []))
 
     def test_sorts_like_postgres(self):
         query = ArchiveQuery(ApiRequest)
@@ -174,6 +207,41 @@ class JsonDurationQueryTest(ArchiveStorageMixin, TestCase):
         self.assertEqual([row.id for row in found], [self.request.id])
         self.assertEqual(ignored, [])
         self.assertEqual(query.apply_lookups({'duration__gte': ['00:00:01']}).count(), 1)
+        self.assertEqual(query.search(('duration', 'headers'), 'bearer')[1], ['duration'])
+
+    def test_json_is_read_with_the_decoder_of_the_field(self):
+        class Upper(json.JSONDecoder):
+            def decode(self, text):
+                return {key.upper(): value for key, value in super().decode(text).items()}
+
+        with patch.object(ApiRequest._meta.get_field('headers'), 'decoder', Upper):
+            row = ArchiveQuery(ApiRequest).apply_lookups({'pk': [str(self.request.id)]})[0]
+
+        self.assertEqual(row.headers, {'AUTHORIZATION': 'Bearer abc'})
+
+
+class ForeignKeyToFieldTest(SimpleTestCase):
+
+    @isolate_apps('tests.example')
+    def test_pk_of_a_foreign_key_to_another_field_is_not_its_column(self):
+        class Country(models.Model):
+            code = models.CharField(max_length=2, unique=True)
+
+            class Meta:
+                app_label = 'example'
+
+        class City(models.Model):
+            country = models.ForeignKey(Country, on_delete=models.CASCADE, to_field='code')
+
+            class Meta:
+                app_label = 'example'
+
+        frame = pl.LazyFrame({'id': [1, 2], 'country_id': ['br', 'pt']})
+        query = ArchiveQuery(City, ArchiveFolder(City), frame)
+
+        self.assertEqual(query.apply_lookups({'country__code__exact': ['br']}).count(), 1)
+        with self.assertRaises(UnsupportedLookup):
+            query.apply_lookups({'country__pk__exact': ['1']})
 
 
 class FakeS3Storage:
@@ -402,6 +470,19 @@ class ChangedColumnTypesTest(SimpleTestCase):
 
         self.assertEqual(rows[self.old_id].requested_at, utc(2025, 1, 10, 12))
 
+    def test_file_written_in_the_time_zone_of_the_database(self, _):
+        old, new = self._write_old_and_new(
+            'requested_at', (utc(2025, 1, 10, 12), pl.Datetime('us', 'America/Sao_Paulo')),
+            (utc(2026, 1, 1, 12), pl.Datetime('us', 'UTC'))
+        )
+
+        for schema_of in (old, new):
+            with self.subTest(schema_of=schema_of):
+                query = self._query([old, new], schema_of)
+
+                self.assertEqual(self._rows(query)[self.old_id].requested_at, utc(2025, 1, 10, 12))
+                self.assertEqual(query.apply_lookups({'requested_at__lt': ['2025-01-10 12:00:01+00:00']}).count(), 1)
+
     def test_newest_file_without_any_value_in_a_datetime_column(self, _):
         old, new = self._write_old_and_new(
             'requested_at', (utc(2025, 1, 10, 12), pl.Datetime('us', 'UTC')), (None, pl.Datetime)
@@ -505,6 +586,10 @@ class PeriodBoundsTest(SimpleTestCase):
          (utc(2026, 6, 10, 3, 0, 0, 1), utc(2026, 6, 16, 10, 0, 0, 1))),
         ('naive_datetime_in_the_current_time_zone', 'requested_at', {'requested_at__gte': ['2026-06-10']},
          (utc(2026, 6, 10, 3), None)),
+        ('two_lookups_on_each_side_keep_the_period_inside_them', 'reference_date',
+         {'reference_date__gte': ['2026-06-10'], 'reference_date__gt': ['2026-06-11'],
+          'reference_date__lte': ['2026-06-20'], 'reference_date__lt': ['2026-06-16']},
+         (utc(2026, 6, 12, 3), utc(2026, 6, 16, 3))),
         ('ignores_other_fields_and_lookups', 'reference_date',
          {'status_code__gte': ['1'], 'reference_date__isnull': ['True'], 'reference_date__year': ['2026']},
          (None, None))]

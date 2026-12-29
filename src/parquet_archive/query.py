@@ -2,7 +2,8 @@ import json
 import operator
 import posixpath
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone as dt_timezone
+from datetime import datetime, timedelta, timezone as dt_timezone
+from decimal import Decimal
 from functools import reduce
 
 import polars as pl
@@ -17,14 +18,16 @@ from django.utils.text import smart_split, unescape_string_literal
 
 from parquet_archive.conf import get_storage
 from parquet_archive.schema import (
-    DECIMAL_TYPE_REGEX, index_value, model_folder, polars_type_for_field, sort_newest_first, start_of_day,
-    to_polars_schema
+    DECIMAL_TYPE_REGEX, MAX_DECIMAL_DIGITS, index_value, model_folder, polars_type_for_field, sort_newest_first,
+    start_of_day, to_polars_schema
 )
 
 try:
+    from botocore.exceptions import BotoCoreError, ClientError
     from storages.backends.s3boto3 import S3Boto3Storage
+    S3_ERRORS = (BotoCoreError, ClientError)
 except ImportError:  # NOTE: django-storages is optional (the "s3" extra)
-    S3Boto3Storage = None
+    S3Boto3Storage, S3_ERRORS = None, ()
 
 
 def _exact(column, value):
@@ -74,8 +77,9 @@ SEARCH_PREFIXES = {'^': 'istartswith', '=': 'iexact', '@': 'icontains'}
 # NOTE: Source file of each row, so pagination rereads only the files of the page
 FILE_COLUMN = '_parquet_archive_file'
 
-# NOTE: A missing or unreadable file fails with OSError in the Django storage and with a polars error on S3
-READ_ERRORS = (OSError, pl.exceptions.PolarsError)
+# NOTE: A missing or unreadable file fails with OSError in the Django storage and with a polars error on S3, where
+# listing the folder fails with a boto3 error
+READ_ERRORS = (OSError, pl.exceptions.PolarsError, *S3_ERRORS)
 
 # NOTE: Errors of a model field converting a value written before the field changed type
 CONVERSION_ERRORS = (ValidationError, ValueError, TypeError)
@@ -218,6 +222,10 @@ class ArchiveFolder:
             expressions.append(
                 (cs.by_name(other_fields, require_all=False) & cs.datetime(time_zone=None)).dt.replace_time_zone('UTC')
             )
+            # NOTE: With TIME_ZONE in DATABASES the values are read, and written, in that time zone
+            expressions.append(
+                (cs.by_name(other_fields, require_all=False) & cs.datetime(time_zone='*')).dt.convert_time_zone('UTC')
+            )
         for dtype, names in _number_and_boolean_fields(fields).items():
             text = cs.by_name(names, require_all=False) & cs.string()
             expressions += [text.name.prefix(RAW_TEXT_PREFIX), _from_text(text, dtype)]
@@ -227,13 +235,21 @@ class ArchiveFolder:
 RANGE_LOOKUPS = ('', 'exact', 'gt', 'gte', 'lt', 'lte')
 
 
+def _project_datetime(value):
+    """A datetime of a lookup in UTC, or without time zone when USE_TZ is False, like the columns."""
+    if settings.USE_TZ:
+        # NOTE: polars does not compare datetimes of different time zones
+        return (timezone.make_aware(value) if timezone.is_naive(value) else value).astimezone(dt_timezone.utc)
+    return timezone.make_naive(value, timezone.get_default_timezone()) if timezone.is_aware(value) else value
+
+
 def index_range(value):
     """
     Start (inclusive) and end (exclusive) of a date or datetime value, as
     saved in ArchiveFile: a whole day for a date, a microsecond for a datetime.
     """
     if isinstance(value, datetime):
-        low = timezone.make_aware(value) if settings.USE_TZ and timezone.is_naive(value) else value
+        low = _project_datetime(value)
         return low, low + timedelta(microseconds=1)
     return index_value(value), index_value(value + timedelta(days=1))
 
@@ -242,8 +258,9 @@ def period_bounds(field, lookups):
     """
     Start (inclusive) and end (exclusive) of the period that the admin
     lookups on the date field let through, as saved in ArchiveFile (see
-    index_value), or None for a bound they do not restrict. Several values
-    become the period that covers all of them.
+    index_value), or None for a bound they do not restrict. Several values of
+    a lookup become the period that covers all of them, and several lookups
+    the period inside all of them.
     """
     start = end = None
     for lookup, values in lookups.items():
@@ -251,18 +268,17 @@ def period_bounds(field, lookups):
         if name != field.attname or lookup_type not in RANGE_LOOKUPS:
             continue
 
-        for value in values if isinstance(values, (list, tuple)) else [values]:
-            value = field.to_python(value)
-            if value is None:
-                continue
+        values = [field.to_python(value) for value in (values if isinstance(values, (list, tuple)) else [values])]
+        ranges = [index_range(value) for value in values if value is not None]
+        if not ranges:
+            continue
 
-            low, high = index_range(value)
-            if lookup_type in ('', 'exact', 'gte', 'gt'):
-                bound = high if lookup_type == 'gt' else low
-                start = bound if start is None else min(start, bound)
-            if lookup_type in ('', 'exact', 'lt', 'lte'):
-                bound = low if lookup_type == 'lt' else high
-                end = bound if end is None else max(end, bound)
+        if lookup_type in ('', 'exact', 'gte', 'gt'):
+            bound = min(high if lookup_type == 'gt' else low for low, high in ranges)
+            start = bound if start is None else max(start, bound)
+        if lookup_type in ('', 'exact', 'lt', 'lte'):
+            bound = max(low if lookup_type == 'lt' else high for low, high in ranges)
+            end = bound if end is None else min(end, bound)
     return start, end
 
 
@@ -401,10 +417,15 @@ class ArchiveQuery:
 
         # NOTE: FKs are saved by attname (e.g. customer_id), so 'customer__id' is the column itself
         is_fk = field.is_relation and getattr(field, 'concrete', False)
-        if is_fk and parts and parts[0] in (field.target_field.name, 'pk'):
-            parts.pop(0)
+        if is_fk and parts:
+            target = field.target_field
+            if parts[0] == target.name or parts[0] == 'pk' and target.primary_key:
+                parts.pop(0)
 
         if parts or not getattr(field, 'concrete', False) or field.attname not in self.columns:
+            raise UnsupportedLookup(lookup)
+        if lookup_type in TEXT_OPERATORS and self.columns[field.attname] == pl.Duration:
+            # NOTE: polars does not convert a duration to text
             raise UnsupportedLookup(lookup)
         return field.attname, field, lookup_type
 
@@ -416,15 +437,13 @@ class ArchiveQuery:
         column_type = self.columns[column]
         if column_type == pl.String:
             return str(value)
-        if isinstance(column_type, pl.Date) and isinstance(value, datetime):
-            return timezone.localtime(value).date() if timezone.is_aware(value) else value.date()
-        if isinstance(column_type, pl.Datetime) and isinstance(value, date):
-            if not isinstance(value, datetime):
-                value = datetime(value.year, value.month, value.day)
-            if column_type.time_zone is None and timezone.is_aware(value):
-                return value.astimezone(dt_timezone.utc).replace(tzinfo=None)
-            if column_type.time_zone is not None and timezone.is_naive(value):
-                return timezone.make_aware(value)
+        if isinstance(value, datetime):
+            return _project_datetime(value)
+        if isinstance(value, (int, Decimal)):
+            _sign, digits, exponent = Decimal(value).as_tuple()
+            if max(len(digits), len(digits) + exponent, -exponent) > MAX_DECIMAL_DIGITS:
+                # NOTE: polars panics on it instead of raising an error
+                raise ValueError(f'Number with more than {MAX_DECIMAL_DIGITS} digits: {value}')
         return value
 
     def _condition(self, column, field, lookup_type, value):
@@ -455,6 +474,10 @@ class ArchiveQuery:
                 continue
 
             column, field, lookup_type = self._resolve_lookup(lookup)
+            if lookup_type == 'in' and not isinstance(values[0], (list, tuple)):
+                # NOTE: The filters of Django have a list of lists here, and multi-select filters of other packages the
+                # list of the values
+                values = [values]
             conditions.append(reduce(operator.or_, (
                 self._condition(column, field, lookup_type, value) for value in values
             )))
@@ -490,9 +513,14 @@ class ArchiveQuery:
         for bit in smart_split(term):
             if bit.startswith(('"', "'")) and bit[0] == bit[-1]:
                 bit = unescape_string_literal(bit)
-            conditions.append(reduce(operator.or_, (
-                self._condition(column, field, lookup_type, bit) for column, field, lookup_type in lookups
-            )))
+            matches = []
+            for column, field, lookup_type in lookups:
+                try:
+                    matches.append(self._condition(column, field, lookup_type, bit))
+                except (*CONVERSION_ERRORS, OverflowError):
+                    # NOTE: Like in the ModelAdmin, a term that the field does not convert matches no row by it
+                    continue
+            conditions.append(reduce(operator.or_, matches, pl.lit(False)))
         return self._new(self.frame.filter(*conditions)), ignored
 
     def sort(self, ordering):
@@ -520,7 +548,7 @@ class ArchiveQuery:
         if value is None:
             return None
         if field.get_internal_type() == 'JSONField':
-            return json.loads(value)
+            return json.loads(value, cls=field.decoder)
         return field.to_python(value)
 
     def _field_value(self, field, row):

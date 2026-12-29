@@ -2,6 +2,7 @@ import html
 import io
 import re
 from datetime import date, datetime, time, timedelta, timezone as dt_timezone
+from unittest import skipUnless
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -27,6 +28,11 @@ from parquet_archive.query import ArchiveFolder, ArchiveQuery, IndexedQuery
 from tests.base import API_REQUEST_CONFIG, SAVED_COLUMNS, ArchivedRequestsMixin, ArchiveStorageMixin, create_policy
 from tests.example.admin import ApiRequestAdmin
 from tests.example.models import ApiRequest, Order, Payment
+
+try:
+    from botocore.exceptions import ClientError
+except ImportError:  # The s3 extra is optional
+    ClientError = None
 
 
 ARCHIVE = {DataSourceFilter.parameter_name: DataSourceFilter.ARCHIVE}
@@ -388,6 +394,19 @@ class ArchiveAdminMixinTest(SuperuserMixin, ArchivedRequestsMixin, TestCase):
 
     def test_detail_of_row_outside_the_archive_returns_404(self):
         self.assertEqual(self.client.get(self._detail_url(uuid4())).status_code, 404)
+
+    @skipUnless(ClientError, 'the s3 extra is not installed')
+    def test_folder_that_s3_refuses_to_list_shows_the_error(self):
+        error = ClientError({'Error': {'Code': 'AccessDenied'}}, 'ListObjectsV2')
+
+        with patch.object(ArchiveFolder, 'paths', side_effect=error), self.assertLogs('parquet_archive.admin', 'ERROR'):
+            response = self.client.get(self.url, ARCHIVE)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(
+            'Some archive files of this table could not be read.',
+            [str(message) for message in response.context['messages']]
+        )
 
     def test_unreadable_file_shows_the_error_without_the_advice_to_index(self):
         get_storage().save('apirequest/20250101T000000_broken.parquet', io.BytesIO(b'not a parquet file'))
