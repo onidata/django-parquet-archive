@@ -13,7 +13,7 @@ from polars.exceptions import PolarsError
 
 from django.conf import settings
 from django.core.files import File
-from django.db import models, transaction
+from django.db import connections, models, router, transaction
 from django.db.models import Func, IntegerField, TextField, Value
 from django.db.models.functions import Cast, Coalesce
 from django.utils import timezone
@@ -84,6 +84,10 @@ def _for_each_policy(policies, run, failure):
             # memory (e.g. the batch of a file that could not be written)
             traceback.clear_frames(error.__traceback__)
             errors[str(policy)] = error
+            # NOTE: A connection dropped by the server would fail every next policy
+            for connection in connections.all(initialized_only=True):
+                if not connection.in_atomic_block:
+                    connection.close_if_unusable_or_obsolete()
     if errors:
         raise ArchiveError(f'Archive policies that failed: {", ".join(errors)}.') from next(iter(errors.values()))
 
@@ -203,7 +207,20 @@ def _write_parquet(storage, folder, data_frame, statistics):
     with tempfile.TemporaryFile() as temporary_file:
         data_frame.write_parquet(temporary_file, statistics=statistics)
         temporary_file.seek(0)
-        return storage.save(new_parquet_path(folder), File(temporary_file))
+        path = new_parquet_path(folder)
+        try:
+            return storage.save(path, File(temporary_file))
+        except Exception:
+            _discard(storage, path)
+            raise
+
+
+def _discard(storage, path):
+    """Removes a file that may have been written halfway, before its rows are deleted."""
+    try:
+        storage.delete(path)
+    except Exception:
+        logger.exception('The file %s could not be removed, and its rows are still in the table.', path)
 
 
 def _to_parquet_value(value):
@@ -303,20 +320,28 @@ def _write_and_delete(storage, folder, info, columns, pks, text_bytes):
     # NOTE: Statistics add about a quarter to the memory of writing a file of long texts, and with one row group per
     # file (the files are picked by ArchiveFile) there is nothing for them to skip
     name = _write_parquet(storage, folder, data_frame, text_bytes < FILE_TEXT_LIMIT)
-    ArchiveFile.objects.update_or_create(
-        content_type=info['content_type'],
-        path=name.removeprefix(f'{folder}/'),
-        defaults={
-            'rows': len(pks),
-            'field': info['index_field'] or '',
-            'min_date': min_date,
-            'max_date': max_date,
-        },
-    )
-    # NOTE: Deletes exactly what was just written by the pks (and not by the filter): a failure halfway
-    # does not duplicate the archive on the next run, and nothing that started to match the filter during
-    # the run is deleted without being in a file
-    info['model'].objects.filter(pk__in=pks).delete()
+    # NOTE: By the pks and not by the filter, so nothing that started to match the filter during the run is deleted
+    # without being in a file. The database is the one delete() uses, also when the manager has its own
+    rows = info['model'].objects.filter(pk__in=pks)
+    rows = rows.using(rows._db or router.db_for_write(info['model']))
+    try:
+        with transaction.atomic(using=rows.db):
+            rows.delete()
+            ArchiveFile.objects.update_or_create(
+                content_type=info['content_type'],
+                path=name.removeprefix(f'{folder}/'),
+                defaults={
+                    'rows': len(pks),
+                    'field': info['index_field'] or '',
+                    'min_date': min_date,
+                    'max_date': max_date,
+                },
+            )
+    except Exception:
+        # NOTE: The file is not removed: the database may still finish a COMMIT whose connection dropped, and it is then
+        # the only copy of the rows
+        logger.warning('The file %s was kept, and its rows may still be in the table.', name)
+        raise
     return len(pks)
 
 
@@ -468,12 +493,17 @@ def _index_policy_files(policy):
         files.filter(path__in=removed[start:start + INDEX_BATCH_SIZE]).delete()
 
     missing = [path for path in paths if indexed.get(path) != (index_field or '')]
+    read = 0
     for start in range(0, len(missing), INDEX_BATCH_SIZE):
         batch = missing[start:start + INDEX_BATCH_SIZE]
         archive_files = _read_archive_files(folder, policy.content_type, index_field, batch)
+        read += len(archive_files)
         with transaction.atomic():
-            files.filter(path__in=batch).delete()
+            files.filter(path__in=[archive_file.path for archive_file in archive_files]).delete()
             ArchiveFile.objects.bulk_create(archive_files, ignore_conflicts=True)
+
+    if missing and not read and len(missing) == len(paths):
+        raise ArchiveError(f'None of the {len(missing)} archive files of {policy} could be read.')
 
     policy.indexed_at = timezone.now()
     policy.save(update_fields=['indexed_at'])

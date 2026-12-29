@@ -19,8 +19,9 @@ from parameterized import parameterized
 from django.contrib.contenttypes.models import ContentType
 from django.core.files.base import ContentFile
 from django.core.files.storage import InMemoryStorage
-from django.db import connection
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.db import IntegrityError, OperationalError, connection, transaction
+from django.db.models.signals import post_delete
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
@@ -407,6 +408,34 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
 
         self.assertFalse(ApiRequest.objects.exists())
 
+    def test_file_whose_rows_could_not_be_deleted_is_kept_and_logged(self):
+        def refuse(**kwargs):
+            raise OperationalError('canceling statement due to statement timeout')
+
+        post_delete.connect(refuse, sender=ApiRequest)
+        self.addCleanup(post_delete.disconnect, refuse, sender=ApiRequest)
+        with self.assertLogs('parquet_archive.archive', level='WARNING') as logs, self.assertRaises(ArchiveError):
+            archive_tables()
+
+        path, = ArchiveFolder(ApiRequest).paths()
+        self.assertIn(path, logs.output[0])
+        self.assertFalse(ArchiveFile.objects.exists())
+        self.assertEqual(ApiRequest.objects.count(), 4)
+
+    def test_file_written_halfway_is_removed(self):
+        storage_class = type(get_storage())
+        save = storage_class.save
+
+        def save_half(storage, name, content):
+            save(storage, name, ContentFile(content.read()[:-20]))
+            raise OSError('No space left on device')
+
+        with patch.object(storage_class, 'save', save_half), \
+                self.assertLogs('parquet_archive.archive', level='ERROR'), self.assertRaises(ArchiveError):
+            archive_tables()
+
+        self.assertEqual(ArchiveFolder(ApiRequest).paths(), [])
+
     def test_does_not_delete_row_that_starts_matching_the_filter_during_the_run(self):
         write_parquet = archive._write_parquet
         created_during = []
@@ -715,6 +744,27 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         self.assertEqual(archive_tables_task.name, 'parquet_archive.archive_tables')
 
 
+class DeleteCommittedTest(ArchiveStorageMixin, TransactionTestCase):
+
+    def test_file_is_kept_when_an_on_commit_hook_fails(self):
+        def refuse():
+            raise IntegrityError('refused by the hook')
+
+        def delete_hook(**kwargs):
+            transaction.on_commit(refuse)
+
+        create_policy()
+        ApiRequest.objects.create(requested_at=timezone.now() - relativedelta(months=6))
+        post_delete.connect(delete_hook, sender=ApiRequest)
+        self.addCleanup(post_delete.disconnect, delete_hook, sender=ApiRequest)
+
+        with self.assertLogs('parquet_archive.archive', level='ERROR'), self.assertRaises(ArchiveError):
+            archive_tables()
+
+        self.assertFalse(ApiRequest.objects.exists())
+        self.assertEqual(ArchiveFolder(ApiRequest).load().collect().height, 1)
+
+
 class RelationsBlockingDeleteTest(ArchiveStorageMixin, TestCase):
 
     def _policy(self, model, date_field, schema):
@@ -1006,6 +1056,18 @@ class IndexFilesTest(ArchiveStorageMixin, TestCase):
         payment_policy.refresh_from_db()
         self.assertIsNotNone(payment_policy.indexed_at)
         self.assertEqual(str(raised.exception), 'Archive policies that failed: example.apirequest.')
+
+    def test_indexing_that_reads_no_file_fails_and_keeps_the_index(self):
+        index_files()
+        ArchivePolicy.objects.update(indexed_at=None)
+        ArchiveFile.objects.update(field='other')
+
+        with patch.object(ArchiveFolder, '_read_file', side_effect=OSError('S3 unavailable')), \
+                self.assertLogs('parquet_archive.archive', level='ERROR'), self.assertRaises(ArchiveError):
+            index_files()
+
+        self.assertTrue(ArchiveFile.objects.exists())
+        self.assertIsNone(ArchivePolicy.objects.get().indexed_at)
 
     def test_soft_time_limit_stops_the_indexing_before_the_next_tables(self):
         create_policy(Payment, config={
