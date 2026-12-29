@@ -1,3 +1,5 @@
+import os
+
 SECRET_KEY = 'parquet-archive-tests'
 
 INSTALLED_APPS = [
@@ -34,6 +36,14 @@ TEMPLATES = [{
 }]
 
 DATABASES = {'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}}
+if 'TEST_POSTGRES_HOST' in os.environ:
+    DATABASES['default'] = {
+        'ENGINE': 'django.db.backends.postgresql',
+        'NAME': 'postgres',
+        'USER': 'postgres',
+        'HOST': os.environ['TEST_POSTGRES_HOST'],
+        'PORT': os.environ.get('TEST_POSTGRES_PORT', '5432'),
+    }
 
 # Not the one of the library, whose migrations must not depend on it
 DEFAULT_AUTO_FIELD = 'django.db.models.AutoField'
