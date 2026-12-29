@@ -7,6 +7,7 @@ from parameterized import parameterized
 
 import polars as pl
 
+from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
 from django.core.checks import run_checks
 from django.core.management import call_command
@@ -105,6 +106,34 @@ class CodeSpecTest(ArchiveStorageMixin, TestCase):
             ids = sorted(error.id for error in errors)
 
         self.assertEqual(ids, ['parquet_archive.E002', 'parquet_archive.E003'])
+
+    def test_every_entry_and_name_with_a_problem_is_in_the_check(self):
+        spec = {
+            1: {},
+            'example.order': '__all__',
+            '*': {'exclude': ['id']},
+            'apirequest': {},
+            'other.request': {},
+            'example.Payment': {},
+            'example.delivery': {'exclude': ['event_ptr_id']},
+            'example.apirequest': {'fields': ['id', 'nope'], 'exclude': ['external_code']},
+        }
+        with self.settings(PARQUET_ARCHIVE_COLUMNS=spec):
+            errors = [error for error in run_checks() if error.id.startswith('parquet_archive.')]
+
+        self.assertEqual([error.id.removeprefix('parquet_archive.') for error in errors[:7]], [
+            'E005', 'E005', 'E003', 'E002', 'W002', 'E002', 'E003',
+        ])
+        self.assertIn('event_ptr_id is the primary key', errors[6].msg)
+        self.assertIn('nope in the column spec is not a field of the model', errors[7].msg)
+        self.assertIn('requested_at is neither in fields nor in exclude', errors[8].msg)
+
+    def test_project_without_the_setting(self):
+        with self.settings():
+            del settings.PARQUET_ARCHIVE_COLUMNS
+            errors = [error for error in run_checks() if error.id.startswith('parquet_archive.')]
+
+        self.assertEqual(errors, [])
 
     def test_app_not_installed_is_a_warning_so_the_migrate_of_the_clients_without_the_app_runs(self):
         spec = {'personalizations.legacyrequest': {'fields': '__all__', 'exclude': ['document']}}
@@ -286,6 +315,12 @@ class CodeSpecTest(ArchiveStorageMixin, TestCase):
         self.assertIn(f'not in the model ({column})', '\n'.join(logs.output))
 
     @override_settings(PARQUET_ARCHIVE_COLUMNS=SAVED_COLUMNS)
+    def test_columns_of_the_table_and_of_its_parent(self):
+        self.assertEqual(sorted(table_columns(Delivery)), [
+            ('example_delivery', 'address'), ('example_delivery', 'event_ptr_id'), ('example_event', 'happened_at'),
+            ('example_event', 'id'),
+        ])
+
     def test_saved_column_that_left_the_model_but_not_the_table_stops_the_policy(self):
         self._add_column('example_apirequest', 'gone_note')
         self.policy.config['schema'] = {**self.policy.config['schema'], 'headers': 'Json', 'duration': 'Duration'}
@@ -319,8 +354,10 @@ class CodeSpecTest(ArchiveStorageMixin, TestCase):
         self.policy.config['schema']['gone_note'] = 'String'
         self.policy.save()
 
-        archive_tables()
+        with self.assertLogs('parquet_archive.archive', level='INFO') as logs:
+            archive_tables()
 
+        self.assertIn('skips the saved fields that left the model and table: gone_note.', logs.output[1])
         self.assertNotIn('gone_note', self._archived_columns())
         self.assertFalse(ApiRequest.objects.filter(pk=self.old.pk).exists())
 

@@ -1,6 +1,8 @@
 from copy import deepcopy
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
+
+import polars as pl
 
 from dateutil.relativedelta import relativedelta
 
@@ -11,6 +13,9 @@ from django.utils import timezone
 from parquet_archive.models import ArchivePolicy
 from tests.example.models import ApiRequest, Customer
 
+# NOTE: polars keeps the date classes of its first conversion, and refuses every date of the run when they are the ones
+# of freezegun, i.e. when a test that freezes the clock runs first
+pl.DataFrame({'date': [date(2026, 1, 1)], 'datetime': [datetime(2026, 1, 1)]})
 
 API_REQUEST_CONFIG = {
     'rows_per_file': 2,

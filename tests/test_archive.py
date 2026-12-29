@@ -18,6 +18,7 @@ from parameterized import parameterized
 
 from django.contrib.contenttypes.models import ContentType
 from django.core.files.base import ContentFile
+from django.core.files.storage import InMemoryStorage
 from django.db import connection
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
@@ -354,6 +355,58 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         self.assertEqual(sorted(data_frame['id'].to_list()), sorted(str(request.id) for request in self.old_requests))
         self.assertEqual(list(ApiRequest.objects.values_list('id', flat=True)), [self.recent.id])
 
+    @parameterized.expand([
+        ('storage', InMemoryStorage, 'save'),
+        ('index', type(ArchiveFile.objects), 'update_or_create'),
+    ])
+    def test_rows_of_the_file_that_fails_stay_in_the_table(self, _, owner, method):
+        original = getattr(owner, method)
+        calls = []
+
+        def fail_on_second_file(*args, **kwargs):
+            calls.append(args)
+            if len(calls) == 2:
+                raise ConnectionError('unavailable')
+            return original(*args, **kwargs)
+
+        with patch.object(owner, method, fail_on_second_file), \
+                self.assertLogs('parquet_archive.archive', level='ERROR'), self.assertRaises(ArchiveError):
+            archive_tables()
+
+        self.assertEqual(ApiRequest.objects.count(), 2)
+        self.assertEqual(ArchiveFile.objects.count(), 1)
+        self.assertIsNone(ArchivePolicy.objects.get().run_finished_at)
+
+    def test_storage_receives_the_file_from_the_start(self):
+        positions = []
+
+        def save(storage, name, content):
+            positions.append(content.tell())
+            return name
+
+        with patch.object(InMemoryStorage, 'save', save):
+            archive_tables()
+
+        self.assertEqual(positions, [0, 0])
+
+    def test_archived_row_is_set_to_null_in_the_rows_that_stay(self):
+        ApiRequest.objects.filter(pk=self.recent.pk).update(retry_of=self.old_requests[0])
+
+        archive_tables()
+
+        self.assertIsNone(ApiRequest.objects.get().retry_of_id)
+
+    def test_archives_the_rows_with_any_of_the_dates_of_the_filter_before_the_cutoff(self):
+        ArchivePolicy.objects.update(config={
+            **API_REQUEST_CONFIG,
+            'filter': {**API_REQUEST_CONFIG['filter'], 'fields': ['requested_at', 'reference_date']},
+        })
+        ApiRequest.objects.filter(pk=self.recent.pk).update(reference_date=date(2020, 1, 1))
+
+        archive_tables()
+
+        self.assertFalse(ApiRequest.objects.exists())
+
     def test_does_not_delete_row_that_starts_matching_the_filter_during_the_run(self):
         write_parquet = archive._write_parquet
         created_during = []
@@ -593,6 +646,14 @@ class ArchiveTablesTest(ArchiveStorageMixin, TestCase):
         self.assertEqual(policy.run_started_at, datetime(2026, 12, 1, 10, tzinfo=dt_timezone.utc))
         self.assertEqual(policy.run_finished_at, datetime(2026, 12, 1, 10, 1, tzinfo=dt_timezone.utc))
 
+    def test_registers_the_run_only_in_its_policy(self):
+        payment_policy = create_policy(Payment)
+
+        archive_tables(model_names=['apirequest'])
+
+        payment_policy.refresh_from_db()
+        self.assertEqual((payment_policy.run_started_at, payment_policy.run_finished_at), (None, None))
+
     def test_failed_run_keeps_the_last_finish(self):
         last_finish = timezone.now() - timedelta(days=1)
         ArchivePolicy.objects.update(run_finished_at=last_finish)
@@ -770,6 +831,11 @@ class ChangedColumnsTest(SimpleTestCase):
         with self.assertRaises(TypeError):
             pl.DataFrame({'a': values}, schema={'a': dtype})
 
+    @parameterized.expand(['NaN', 'Infinity', '-Infinity'])
+    def test_decimal_that_polars_panics_on_is_refused_before(self, value):
+        with self.assertRaisesMessage(ArchiveError, 'The values of a have a decimal NaN or infinity'):
+            archive._data_frame({'a': [Decimal('1'), Decimal(value)]}, {'a': pl.Decimal(14, 2)})
+
     def test_changed_column_with_the_types(self):
         columns = {'a': [Decimal('1.234')], 'b': ['x'], 'c': [datetime(2024, 1, 2, 10, 30)]}
         data_frame = pl.DataFrame(columns, schema={'a': pl.Decimal(14, 2), 'b': pl.String, 'c': pl.Date})
@@ -816,6 +882,49 @@ class IndexFilesTest(ArchiveStorageMixin, TestCase):
         index_files()
 
         self.assertEqual(self._registered(), self.registered)
+
+    def test_indexes_and_removes_more_files_than_a_batch(self):
+        ArchiveFile.objects.all().delete()
+        for index in range(3):
+            self._save_parquet(f'20250101T00000{index}_x.parquet', {
+                'id': ['x'], 'requested_at': [datetime(2025, 1, 1, tzinfo=dt_timezone.utc)]
+            })
+        ArchiveFile.objects.bulk_create(
+            ArchiveFile(content_type=self.policy.content_type, path=f'gone_{index}.parquet', rows=1)
+            for index in range(5)
+        )
+
+        with patch.object(archive, 'INDEX_BATCH_SIZE', 2):
+            index_files()
+
+        self.assertEqual(
+            sorted(ArchiveFile.objects.values_list('path', flat=True)), sorted(ArchiveFolder(ApiRequest).paths())
+        )
+        self.assertEqual(ArchiveFile.objects.count(), 5)
+
+    def test_keeps_the_index_of_the_other_tables(self):
+        ArchiveFile.objects.create(
+            content_type=ContentType.objects.get_for_model(Payment), path='payment.parquet', rows=1
+        )
+
+        index_files()
+
+        self.assertTrue(ArchiveFile.objects.filter(path='payment.parquet').exists())
+
+    def test_keeps_what_was_saved_while_it_listed_the_storage(self):
+        paths = ArchiveFolder.paths
+
+        def save_after_listing(folder):
+            listed = paths(folder)
+            ArchiveFile.objects.create(content_type=self.policy.content_type, path='new.parquet', rows=1)
+            ArchivePolicy.objects.update(active=False)
+            return listed
+
+        with patch.object(ArchiveFolder, 'paths', save_after_listing):
+            index_files()
+
+        self.assertTrue(ArchiveFile.objects.filter(path='new.parquet').exists())
+        self.assertFalse(ArchivePolicy.objects.get().active)
 
     def test_reads_again_the_files_indexed_by_another_field(self):
         ArchiveFile.objects.update(field='status_code', min_date=None, max_date=None)

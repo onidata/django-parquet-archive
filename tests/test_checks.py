@@ -32,6 +32,26 @@ class CheckArchivePoliciesTest(TestCase):
             'example.apirequest',
         )])
 
+    def test_checks_the_policies_after_the_ones_of_other_apps_and_of_removed_models(self):
+        gone = ContentType.objects.create(app_label='example', model='gone')
+        for content_type in (ContentType.objects.get(app_label='auth', model='user'), gone):
+            ArchivePolicy.objects.create(content_type=content_type, config=API_REQUEST_CONFIG)
+        create_policy(config={**API_REQUEST_CONFIG, 'ordering': ['-gone_at']})
+        create_policy(Payment, config={
+            'rows_per_file': 1,
+            'filter': {'fields': ['paid_on'], 'keep_for': 1, 'unit': 'days'},
+            'ordering': ['-gone_on'],
+            'schema': {'id': 'Int64', 'paid_on': 'Date', 'description': 'String'},
+        })
+
+        warnings = check_archive_policies([apps.get_app_config('example')], databases=['default'])
+
+        self.assertCountEqual([(warning.id, str(warning.obj)) for warning in warnings], [
+            ('parquet_archive.I001', 'example.gone'),
+            ('parquet_archive.W001', 'example.apirequest'),
+            ('parquet_archive.W001', 'example.payment'),
+        ])
+
     def test_only_the_policies_of_the_apps_checked(self):
         create_policy(config={**API_REQUEST_CONFIG, 'ordering': ['-gone_at']})
 

@@ -6,14 +6,18 @@ import polars as pl
 
 from parameterized import parameterized
 
+from django.contrib.contenttypes.fields import GenericForeignKey, GenericRelation
 from django.core.management import call_command
 from django.db import models
 from django.test import SimpleTestCase, TestCase
+from django.test.utils import isolate_apps
 from django.utils import timezone
 
+from parquet_archive.models import orphan_columns
 from parquet_archive.schema import (
     TIMESTAMPED_FILE_REGEX, date_field_paths, day_of, index_value, model_folder, new_parquet_path,
-    polars_type_for_field, relations_blocking_delete, sort_newest_first, to_polars_schema, widens
+    polars_type_for_field, relations_blocking_delete, repeats_rows, sort_newest_first, start_of_day,
+    to_polars_schema, widens
 )
 from tests.example.models import ApiRequest, Customer, Order
 
@@ -35,6 +39,23 @@ class PolarsTypeForFieldTest(SimpleTestCase):
         for field_name, type_name in expected.items():
             with self.subTest(field=field_name):
                 self.assertEqual(polars_type_for_field(ApiRequest._meta.get_field(field_name)), type_name)
+
+    @parameterized.expand([
+        (models.SlugField, 'String', pl.String),
+        (models.GenericIPAddressField, 'String', pl.String),
+        (models.FileField, 'String', pl.String),
+        (models.BigAutoField, 'Int64', pl.Int64),
+        (models.SmallAutoField, 'Int64', pl.Int64),
+        (models.BigIntegerField, 'Int64', pl.Int64),
+        (models.SmallIntegerField, 'Int64', pl.Int64),
+        (models.PositiveIntegerField, 'Int64', pl.Int64),
+        (models.PositiveBigIntegerField, 'Int64', pl.Int64),
+        (models.PositiveSmallIntegerField, 'Int64', pl.Int64),
+        (models.FloatField, 'Float64', pl.Float64),
+    ])
+    def test_maps_the_other_fields_of_django(self, field_class, type_name, dtype):
+        self.assertEqual(polars_type_for_field(field_class(primary_key=True)), type_name)
+        self.assertEqual(to_polars_schema({'a': type_name}), {'a': dtype})
 
     def test_json_is_written_as_text_and_duration_as_duration(self):
         self.assertEqual(polars_type_for_field(ApiRequest._meta.get_field('headers')), 'Json')
@@ -114,6 +135,18 @@ class SchemaTest(SimpleTestCase):
         with self.settings(USE_TZ=False):
             self.assertEqual(index_value(date(2026, 6, 28)), datetime(2026, 6, 28))
 
+    def test_start_of_day_uses_project_time_zone_and_not_the_active_one(self):
+        with timezone.override('UTC'):
+            self.assertEqual(start_of_day(date(2026, 6, 28)), datetime(2026, 6, 28, 3, tzinfo=dt_timezone.utc))
+
+    @parameterized.expand([
+        ('many_to_many', Order, 'tags__name', True),
+        ('reverse_foreign_key', Customer, 'requests__method', True),
+        ('foreign_key', ApiRequest, 'customer__name', False),
+    ])
+    def test_path_that_repeats_the_rows(self, _, model, path, repeats):
+        self.assertIs(repeats_rows(model, path), repeats)
+
     def test_model_folder_is_the_lowercase_class_name(self):
         self.assertEqual(model_folder(ApiRequest), 'apirequest')
 
@@ -173,6 +206,50 @@ class RelationsBlockingDeleteTest(SimpleTestCase):
 
         with patch.object(relation, 'on_delete', models.DB_CASCADE):
             self.assertEqual(relations_blocking_delete(Customer), ['example.ApiRequest.customer (DB_CASCADE)'])
+
+    def test_fk_with_restrict(self):
+        relation = ApiRequest._meta.get_field('customer').remote_field
+
+        with patch.object(relation, 'on_delete', models.RESTRICT):
+            self.assertEqual(relations_blocking_delete(Customer), ['example.ApiRequest.customer (RESTRICT)'])
+
+    @isolate_apps('tests.example', 'django.contrib.contenttypes')
+    def test_relation_without_reverse_name_and_generic_relation(self):
+        class Note(models.Model):
+            content_type = models.ForeignKey('contenttypes.ContentType', on_delete=models.CASCADE)
+            object_id = models.IntegerField()
+            target = GenericForeignKey()
+
+            class Meta:
+                app_label = 'example'
+
+        class Invoice(models.Model):
+            notes = GenericRelation(Note)
+
+            class Meta:
+                app_label = 'example'
+
+        class Line(models.Model):
+            invoice = models.ForeignKey(Invoice, on_delete=models.CASCADE, related_name='+')
+
+            class Meta:
+                app_label = 'example'
+
+        self.assertEqual(
+            sorted(relations_blocking_delete(Invoice)),
+            ['example.Line.invoice (CASCADE)', 'example.Note (relation notes)']
+        )
+
+    @isolate_apps('tests.example')
+    def test_column_with_another_name_than_its_field_is_not_orphan(self):
+        class Legacy(models.Model):
+            note = models.TextField(db_column='ds_note')
+
+            class Meta:
+                app_label = 'example'
+
+        table = Legacy._meta.db_table
+        self.assertEqual(orphan_columns(Legacy, [(table, 'id'), (table, 'ds_note'), (table, 'note')], []), ['note'])
 
     def test_many_to_many_and_cascade_wrapped_like_polymorphic(self):
         self.assertEqual(
