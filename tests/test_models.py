@@ -228,6 +228,7 @@ class ModelProblemsTest(TestCase):
         ('primary_key_as_pk', {'schema': {'pk': 'String', **{key: SCHEMA[key] for key in SCHEMA if key != 'id'}}}),
         ('field_of_a_relation', {'schema': {**SCHEMA, 'customer__name': 'String'}}),
         ('random_ordering', {'ordering': ['-requested_at', '?']}),
+        ('other_unit_of_the_age', {'filter': {**API_REQUEST_CONFIG['filter'], 'unit': 'weeks'}}),
     ])
     def test_other_columns_and_orderings_that_values_and_order_by_take(self, _, config):
         self.assertEqual(self._policy(**config).model_problems(), [])
@@ -253,6 +254,15 @@ class ModelProblemsTest(TestCase):
          'customer__gone_at is no longer in the model'),
         ('ordering', {'ordering': ['-gone_at']}, 'gone_at is no longer in the model'),
         ('transform_of_a_removed_field', {'ordering': ['gone_at__date']}, 'gone_at__date is no longer in the model'),
+        ('filter_field_that_is_no_longer_a_date', {'filter': {**API_REQUEST_CONFIG['filter'], 'fields': ['url']}},
+         'url in the filter is not a date field'),
+        ('time_of_the_filter_field', {'filter': {**API_REQUEST_CONFIG['filter'], 'fields': ['requested_at__time']}},
+         'requested_at__time in the filter is not a date field'),
+        ('filter_field_through_many_rows',
+         {'filter': {**API_REQUEST_CONFIG['filter'], 'fields': ['retries__requested_at']}},
+         'retries__requested_at goes through a relation with many rows, which would repeat the archived rows'),
+        ('unit_in_the_singular', {'filter': {**API_REQUEST_CONFIG['filter'], 'unit': 'day'}},
+         'day is not a unit of the age (days, months or years)'),
     ])
     def test_problems(self, _, config, problem):
         self.assertEqual(self._policy(**config).model_problems(), [problem])

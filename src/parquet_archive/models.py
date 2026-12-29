@@ -16,8 +16,8 @@ from django.utils.translation import gettext_lazy as _
 from parquet_archive.checks import WILDCARD_IGNORED_COLUMNS
 from parquet_archive.conf import ALL_FIELDS, get_column_spec
 from parquet_archive.schema import (
-    DATE_FIELD_TYPES, field_of_path, polars_type_for_field, relations_blocking_delete, repeats_rows, to_polars_schema,
-    widens
+    field_of_path, is_date_path, polars_type_for_field, relations_blocking_delete, repeats_rows, to_polars_schema,
+    type_of_path, widens
 )
 
 INDEXING_RETRY_AFTER = timedelta(hours=1)
@@ -79,14 +79,21 @@ def spec_problems(model, spec):
     names = set().union(*(_spec_names(field) for field in model._meta.concrete_fields))
     listed = [*(fields if fields not in (None, ALL_FIELDS) else []), *exclude]
     problems = [f'{name} in the column spec is not a field of the model' for name in listed if name not in names]
-    pk = model._meta.pk
-    if _spec_names(pk) & set(exclude):
-        problems.append(f'{pk.attname} is the primary key, which the archive always saves, and cannot be excluded')
+    problems += [
+        f'{pk.attname} is the primary key, which the archive always saves, and cannot be excluded'
+        for pk in model._meta.pk_fields
+        if _spec_names(pk) & set(exclude)
+    ]
     if fields not in (None, ALL_FIELDS):
         problems += [
             f'{field.attname} is neither in fields nor in exclude of the column spec'
             for field in model._meta.concrete_fields
             if not _spec_names(field) & set(listed)
+        ]
+        problems += [
+            f'{field.attname} is both in fields and in exclude of the column spec'
+            for field in model._meta.concrete_fields
+            if _spec_names(field) & set(fields) and _spec_names(field) & set(exclude)
         ]
     if fields is not None:
         problems += [
@@ -100,12 +107,12 @@ def spec_problems(model, spec):
         problems += [
             f'{path} in the filter of the column spec is not a date field of the model'
             for path in spec['filter']
-            if not _is_date_field(field_of_path(model, path))
+            if not is_date_path(model, path)
         ]
     problems += [
         f'{item} in the ordering of the column spec is not a field of the model'
         for item in spec.get('ordering', [])
-        if item != '?' and field_of_path(model, item.removeprefix('-')) is None
+        if item != '?' and type_of_path(model, item.removeprefix('-')) is None
     ]
     problems += [
         f'{path} in the {key} of the column spec goes through a relation with many rows, which would repeat the '
@@ -115,10 +122,6 @@ def spec_problems(model, spec):
         if repeats_rows(model, path.removeprefix('-'))
     ]
     return problems
-
-
-def _is_date_field(field):
-    return field is not None and field.get_internal_type() in DATE_FIELD_TYPES
 
 
 def table_columns(model):
@@ -400,6 +403,22 @@ class ArchivePolicy(models.Model):
             *(item.removeprefix('-') for item in self.get_ordering() if item != '?'),
         ])
         problems += [f'{path} is no longer in the model' for path in paths if field_of_path(model, path) is None]
+        problems += [
+            f'{path} goes through a relation with many rows, which would repeat the archived rows'
+            for path in paths if repeats_rows(model, path)
+        ]
+        if 'filter' not in spec:
+            problems += [
+                f'{path} in the filter is not a date field'
+                for path in self.get_filter_fields()
+                if type_of_path(model, path) is not None and not is_date_path(model, path)
+                and not isinstance(field_of_path(model, path), models.JSONField)
+            ]
+        unit = self.config['filter']['unit']
+        if not unit.endswith('s'):
+            # NOTE: relativedelta also takes the singular, which replaces that part of the date instead of subtracting
+            # it: with day=90 the cutoff is the end of the month, after every row
+            problems.append(f'{unit} is not a unit of the age (days, months or years)')
         relations = relations_blocking_delete(model)
         if relations:
             problems.append(f'{BLOCKING_RELATIONS}: {", ".join(relations)}')

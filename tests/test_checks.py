@@ -5,7 +5,7 @@ from django.apps import apps
 from django.contrib.contenttypes.models import ContentType
 from django.core import checks
 from django.core.management import call_command
-from django.db import DatabaseError
+from django.db import DatabaseError, connection
 from django.test import TestCase
 
 from parquet_archive.checks import check_archive_policies
@@ -116,6 +116,18 @@ class CheckArchivePoliciesTest(TestCase):
     def test_database_without_the_tables_of_the_app(self):
         with patch.object(ArchivePolicy.objects, 'using', side_effect=DatabaseError):
             self.assertEqual(check_archive_policies(databases=['default']), [])
+
+    def test_policy_table_of_an_older_version(self):
+        create_policy(config={**API_REQUEST_CONFIG, 'ordering': ['-gone_at']})
+        with connection.cursor() as cursor:
+            if connection.vendor == 'postgresql':
+                # NOTE: PostgreSQL refuses ALTER TABLE with the deferred foreign key check of the policy
+                cursor.execute('SET CONSTRAINTS ALL IMMEDIATE')
+            cursor.execute('ALTER TABLE parquet_archive_archivepolicy DROP COLUMN run_finished_at')
+
+        warnings = check_archive_policies(databases=['default'])
+
+        self.assertEqual([warning.id for warning in warnings], ['parquet_archive.W001'])
 
     def test_configuration_that_cannot_be_read_is_a_warning(self):
         create_policy(config={key: value for key, value in API_REQUEST_CONFIG.items() if key != 'ordering'})

@@ -12,13 +12,14 @@ from django.contrib.contenttypes.models import ContentType
 from django.core.checks import run_checks
 from django.core.management import call_command
 from django.core.management.base import SystemCheckError
-from django.db import connection
+from django.db import connection, models
 from django.test import TestCase, override_settings
+from django.test.utils import isolate_apps
 from django.utils import timezone
 
 from parquet_archive.archive import ArchiveError, archive_tables
 from parquet_archive.conf import get_storage
-from parquet_archive.models import ArchivePolicy, table_columns
+from parquet_archive.models import ArchivePolicy, spec_problems, table_columns
 from parquet_archive.query import ArchiveFolder
 from tests.base import SAVED_COLUMNS, ArchiveStorageMixin, create_policy
 from tests.example.models import ApiRequest, Delivery
@@ -382,8 +383,14 @@ class CodeSpecTest(ArchiveStorageMixin, TestCase):
     def test_filter_and_ordering_that_are_not_fields_fail_the_check(self):
         spec = {
             'fields': '__all__', 'exclude': ['external_code'],
-            'filter': ['requested_at', 'customer__registered_at', 'gone_at', 'status_code', 'customer__gone_at'],
-            'ordering': ['-gone_at', '?', 'customer_id', '-customer__name', 'customer__gone'],
+            'filter': [
+                'requested_at', 'requested_at__date', 'customer__registered_at', 'gone_at', 'status_code',
+                'customer__gone_at', 'requested_at__time',
+            ],
+            'ordering': [
+                '-gone_at', '?', 'customer_id', '-customer__name', 'customer__gone', 'requested_at__year', 'headers__a',
+                'url__nope',
+            ],
         }
 
         errors = self._spec_errors({'example.apirequest': spec})
@@ -393,8 +400,10 @@ class CodeSpecTest(ArchiveStorageMixin, TestCase):
             f'{prefix}gone_at in the filter of the column spec is not a date field of the model.',
             f'{prefix}status_code in the filter of the column spec is not a date field of the model.',
             f'{prefix}customer__gone_at in the filter of the column spec is not a date field of the model.',
+            f'{prefix}requested_at__time in the filter of the column spec is not a date field of the model.',
             f'{prefix}-gone_at in the ordering of the column spec is not a field of the model.',
             f'{prefix}customer__gone in the ordering of the column spec is not a field of the model.',
+            f'{prefix}url__nope in the ordering of the column spec is not a field of the model.',
         ])
 
     def test_filter_and_ordering_that_repeat_the_rows_fail_the_check(self):
@@ -409,6 +418,29 @@ class CodeSpecTest(ArchiveStorageMixin, TestCase):
         self.assertEqual(self._spec_errors({'example.apirequest': spec}), [
             f'{prefix}retries__requested_at in the filter of the column spec {suffix}',
             f'{prefix}-customer__requests__requested_at in the ordering of the column spec {suffix}',
+        ])
+
+    def test_field_in_fields_and_in_exclude_fails_the_check(self):
+        columns = [column for column in ALL_COLUMNS if column != 'customer_id']
+        spec = {'fields': [*columns, 'customer'], 'exclude': ['external_code', 'customer_id']}
+
+        self.assertEqual(self._spec_errors({'example.apirequest': spec}), [
+            'The column spec of example.apirequest does not match the model: customer_id is both in fields and in '
+            'exclude of the column spec.'
+        ])
+
+    @isolate_apps('tests.example')
+    def test_part_of_a_composite_primary_key_cannot_be_excluded(self):
+        class Seat(models.Model):
+            pk = models.CompositePrimaryKey('row', 'number')
+            row = models.IntegerField()
+            number = models.IntegerField()
+
+            class Meta:
+                app_label = 'example'
+
+        self.assertEqual(spec_problems(Seat, {'exclude': ['number']}), [
+            'number is the primary key, which the archive always saves, and cannot be excluded'
         ])
 
     def test_empty_filter_fails_the_check(self):

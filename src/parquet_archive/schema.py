@@ -7,7 +7,7 @@ import polars as pl
 
 from django.conf import settings
 from django.contrib.contenttypes.fields import GenericRelation
-from django.core.exceptions import FieldDoesNotExist
+from django.core.exceptions import FieldDoesNotExist, FieldError
 from django.db import models
 from django.db.models.constants import LOOKUP_SEP
 from django.utils import timezone
@@ -27,6 +27,8 @@ POLARS_TYPES = {
 }
 
 DECIMAL_TYPE_REGEX = re.compile(r'^Decimal\((?P<precision>\d+),\s*(?P<scale>\d+)\)$')
+
+MAX_DECIMAL_DIGITS = 38
 
 POLARS_TYPE_BY_FIELD = {
     'CharField': 'String',
@@ -166,6 +168,8 @@ def polars_type_for_field(field):
     """
     if field.is_relation:
         return polars_type_for_field(field.target_field)
+    if isinstance(field, models.GeneratedField):
+        return polars_type_for_field(field.output_field)
 
     internal_type = field.get_internal_type()
     if internal_type == 'JSONField':
@@ -173,6 +177,8 @@ def polars_type_for_field(field):
     if hasattr(field, 'from_db_value'):
         return None
     if internal_type == 'DecimalField':
+        if not field.max_digits or field.max_digits > MAX_DECIMAL_DIGITS:
+            return None
         return f'Decimal({field.max_digits},{field.decimal_places})'
     return POLARS_TYPE_BY_FIELD.get(internal_type)
 
@@ -212,6 +218,23 @@ def field_of_path(model, path):
             return field
         opts = field.related_model._meta
     return field
+
+
+def type_of_path(model, path):
+    """
+    Field with the type of a lookup path of the model in a query, after its
+    transforms (e.g. a TimeField for requested_at__time), or None when Django
+    does not resolve it.
+    """
+    try:
+        return models.F(path).resolve_expression(models.QuerySet(model).query).output_field
+    except FieldError:
+        return None
+
+
+def is_date_path(model, path):
+    field = type_of_path(model, path)
+    return field is not None and field.get_internal_type() in DATE_FIELD_TYPES
 
 
 def repeats_rows(model, path):

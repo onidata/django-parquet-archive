@@ -61,6 +61,18 @@ class PolarsTypeForFieldTest(SimpleTestCase):
         self.assertEqual(polars_type_for_field(ApiRequest._meta.get_field('headers')), 'Json')
         self.assertEqual(polars_type_for_field(ApiRequest._meta.get_field('duration')), 'Duration')
 
+    @parameterized.expand([
+        (models.DecimalField(max_digits=38, decimal_places=2), 'Decimal(38,2)'),
+        (models.DecimalField(max_digits=39, decimal_places=2), None),
+        (models.DecimalField(), None),
+        (models.GeneratedField(
+            expression=models.F('amount') * 2, output_field=models.DecimalField(max_digits=12, decimal_places=2),
+            db_persist=True
+        ), 'Decimal(12,2)'),
+    ])
+    def test_decimal(self, field, type_name):
+        self.assertEqual(polars_type_for_field(field), type_name)
+
     def test_does_not_support_other_fields_with_from_db_value(self):
         self.assertIsNone(polars_type_for_field(ApiRequest._meta.get_field('external_code')))
 

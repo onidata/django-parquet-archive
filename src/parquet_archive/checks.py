@@ -48,8 +48,11 @@ def check_archive_policies(app_configs=None, databases=None, **kwargs):
         try:
             # NOTE: The savepoint keeps a transaction around the check usable on PostgreSQL after the error
             with transaction.atomic(using=database):
+                # NOTE: Only these columns, or the policy table of an older version, which has fewer, would look missing
                 policies = list(
-                    ArchivePolicy.objects.using(database).filter(active=True).select_related('content_type')
+                    ArchivePolicy.objects.using(database).filter(active=True).select_related('content_type').only(
+                        'config', 'content_type__app_label', 'content_type__model'
+                    )
                 )
         except DatabaseError:
             # NOTE: Before the first migrate, or in a database without the app, the table does not exist

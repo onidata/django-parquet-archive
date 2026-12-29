@@ -225,6 +225,14 @@ class ArchivePolicyPermissionsTest(TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertTrue(self.policy.active)
 
+    def test_lists_the_policy_of_a_migration_with_another_unit(self):
+        self.policy.config['filter']['unit'] = 'weeks'
+        self.policy.save()
+
+        response = self.client.get(reverse('admin:parquet_archive_archivepolicy_changelist'))
+
+        self.assertContains(response, '3 weeks')
+
     def test_does_not_list_the_run_action(self):
         response = self.client.get(reverse('admin:parquet_archive_archivepolicy_changelist'))
 

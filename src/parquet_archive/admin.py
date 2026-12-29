@@ -619,8 +619,8 @@ class ArchivePolicyAdmin(admin.ModelAdmin):
     @admin.display(description=gettext_lazy('Keep for'))
     def get_keep_for(self, obj):
         row_filter = obj.config['filter']
-        unit = ArchivePolicy.TimeUnit(row_filter['unit']).label.lower()
-        return f"{row_filter['keep_for']} {unit}"
+        unit = row_filter['unit']
+        return f"{row_filter['keep_for']} {dict(ArchivePolicy.TimeUnit.choices).get(unit, unit).lower()}"
 
     @admin.display(description=gettext_lazy('Date fields'))
     def get_date_fields(self, obj):
